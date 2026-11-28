@@ -25,6 +25,25 @@ const ONE_TOKEN_SOURCE_MESSAGE: &str =
      spec.tokensSecretProviderClass (a Secret Manager CSI projection); with both set there is no \
      way to tell which registry is actually being served";
 
+/// The CEL rule enforcing that a `peerTls` names at most one peer TLS source
+/// (#243). Presence tests only, for the same reason as [`ONE_TOKEN_SOURCE_RULE`].
+const ONE_PEER_TLS_SOURCE_RULE: &str =
+    "!(has(self.peerTls) && has(self.peerTls.secretName) && has(self.peerTls.secretProviderClass))";
+
+const ONE_PEER_TLS_SOURCE_MESSAGE: &str =
+    "set at most one of spec.peerTls.secretName (a Kubernetes Secret) or \
+     spec.peerTls.secretProviderClass (a Secrets Store CSI projection); with both set there is no \
+     way to tell which peer certificate is being served";
+
+/// The CEL rule requiring a `peerTls` to name one peer TLS source (#243): with
+/// neither set the peer wiring has no files to mount. Presence tests only.
+const PEER_TLS_SOURCE_REQUIRED_RULE: &str =
+    "!has(self.peerTls) || (has(self.peerTls.secretName) != has(self.peerTls.secretProviderClass))";
+
+const PEER_TLS_SOURCE_REQUIRED_MESSAGE: &str =
+    "set exactly one of spec.peerTls.secretName or spec.peerTls.secretProviderClass when \
+     spec.peerTls is set; with neither set there is no Secret or CSI projection to mount";
+
 /// The CEL rule rejecting a backup schedule that can only ever 401: a
 /// `spec.backup` with no `adminTokenSecret` on an instance running
 /// `auth: required` (#3058). Presence tests only, for the same reason as
@@ -65,6 +84,55 @@ pub fn crd_yaml() -> String {
         attached > 0,
         "the backup-admin-token rule must reach the spec schema; the generated CRD changed shape"
     );
+    let attached = service_k8s::crd::add_spec_validation_rule(
+        &mut crd,
+        ONE_PEER_TLS_SOURCE_RULE,
+        ONE_PEER_TLS_SOURCE_MESSAGE,
+    );
+    assert!(
+        attached > 0,
+        "the one-peer-TLS-source rule (spec.peerTls.secretName, spec.peerTls.secretProviderClass) must reach the spec schema; the generated CRD changed shape"
+    );
+    let attached = service_k8s::crd::add_spec_validation_rule(
+        &mut crd,
+        PEER_TLS_SOURCE_REQUIRED_RULE,
+        PEER_TLS_SOURCE_REQUIRED_MESSAGE,
+    );
+    assert!(
+        attached > 0,
+        "the peer-TLS-source-required rule (spec.peerTls.secretName, spec.peerTls.secretProviderClass) must reach the spec schema; the generated CRD changed shape"
+    );
     let yaml = serde_yaml::to_string(&crd).expect("CRD serializes");
     service_k8s::crd::quote_yaml_1_1_boolean_like_strings(&yaml)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The CEL rule texts that `crd_yaml()` attaches to the spec schema.
+    fn spec_rule_texts() -> Vec<String> {
+        let doc: serde_yaml::Value = serde_yaml::from_str(&crd_yaml()).expect("CRD parses as YAML");
+        doc["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]
+            ["x-kubernetes-validations"]
+            .as_sequence()
+            .expect("spec carries validation rules")
+            .iter()
+            .filter_map(|r| r["rule"].as_str().map(str::to_owned))
+            .collect()
+    }
+
+    #[test]
+    fn crd_yaml_attaches_both_peer_tls_rules() {
+        let rules = spec_rule_texts();
+
+        assert!(
+            rules.iter().any(|r| r == ONE_PEER_TLS_SOURCE_RULE),
+            "crd_yaml() must attach the one-peer-TLS-source rule"
+        );
+        assert!(
+            rules.iter().any(|r| r == PEER_TLS_SOURCE_REQUIRED_RULE),
+            "crd_yaml() must attach the peer-TLS-source-required rule"
+        );
+    }
 }
