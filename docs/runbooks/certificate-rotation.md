@@ -58,6 +58,58 @@ BASE=<tape HTTP endpoint, as in the smoke sequence>
    curl -s $BASE/raftz
    ```
 
+## Operator-managed instance (spec.peerTls)
+
+The operator can take the peer files from a Kubernetes Secret or from a Secrets Store CSI projection. Set exactly one source in the `Tape` spec:
+
+```yaml
+spec:
+  peerTls:
+    secretName: <instance>-peer-tls
+```
+
+- `secretName`: a Secret in the same namespace.
+- `secretProviderClass`: a SecretProviderClass in the same namespace, read through a Secrets Store CSI volume. Set `spec.peerTls.csiDriver` to the driver name. The default is `secrets-store.csi.k8s.io`.
+
+The CRD rejects a spec that sets both sources, and a spec that sets neither.
+
+The source must hold three files: `tls.crt`, `tls.key` and `ca.crt`. The operator mounts them read-only at `/var/run/secrets/tape-peer-tls`. It sets `TAPE_PEER_MTLS=on`, `TAPE_PEER_TLS_CERT`, `TAPE_PEER_TLS_KEY` and `TAPE_PEER_TLS_CA` to those paths. These names differ from the `cert.pem`, `key.pem` and `ca.pem` of the manual steps above.
+
+A cert-manager `Certificate` for the Secret:
+
+```yaml
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: <instance>-peer-tls
+spec:
+  secretName: <instance>-peer-tls
+  issuerRef:
+    name: <issuer>
+    kind: Issuer
+  usages:
+    - server auth
+    - client auth
+  dnsNames:
+    - <instance>-0.<instance>-headless.<namespace>.svc
+    - <instance>-1.<instance>-headless.<namespace>.svc
+    - <instance>-2.<instance>-headless.<namespace>.svc
+    - "*.<instance>-headless.<namespace>.svc"
+```
+
+cert-manager writes `ca.crt` into the Secret only when the issuer has a CA. A `CA` or `SelfSigned` issuer does. With another issuer, add `ca.crt` to the Secret yourself.
+
+Rotation works as follows:
+
+- The kubelet refreshes the mounted Secret files, about 60 seconds after the change.
+- Tape looks at the files every 30 seconds (`peer_tls::RELOAD_INTERVAL`) and reloads them without a restart.
+- A reload that fails keeps the last good material.
+- The operator does not restart pods on rotation.
+
+See [What rotates](#what-rotates) and [If a reload fails](#if-a-reload-fails).
+
+For a CSI source, rotation needs the driver to rotate the mounted files. That is a setting of the driver. Tape does not check it.
+
 ## Rotate the CA
 
 Trust both CAs first, then move to the new one.
