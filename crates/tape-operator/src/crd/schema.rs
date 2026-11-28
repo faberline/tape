@@ -49,12 +49,20 @@ const PEER_TLS_SOURCE_REQUIRED_MESSAGE: &str =
 /// `auth: required` (#3058). Presence tests only, for the same reason as
 /// [`ONE_TOKEN_SOURCE_RULE`].
 const BACKUP_NEEDS_ADMIN_TOKEN_RULE: &str =
-    "!(has(self.backup) && self.auth == 'required' && !has(self.backup.adminTokenSecret))";
+    "!(has(self.backup) && self.auth == 'required' && !has(self.backup.adminTokenSecret) && !has(self.backup.adminTokenSecretProviderClass))";
 
 const BACKUP_NEEDS_ADMIN_TOKEN_MESSAGE: &str =
-    "set spec.backup.adminTokenSecret when spec.auth is required, or the scheduled \
-     backup runs authenticate with no token and every run fails 401 while the instance \
-     keeps reporting Ready";
+    "set spec.backup.adminTokenSecret or spec.backup.adminTokenSecretProviderClass when \
+     spec.auth is required, or the scheduled backup runs authenticate with no token and \
+     every run fails 401 while the instance keeps reporting Ready";
+
+/// The CEL rule rejecting a `spec.backup` that names both admin-token sources
+/// (#246). Presence tests only, for the same reason as [`ONE_TOKEN_SOURCE_RULE`].
+const ONE_BACKUP_TOKEN_SOURCE_RULE: &str = "!(has(self.backup) && has(self.backup.adminTokenSecret) && has(self.backup.adminTokenSecretProviderClass))";
+
+const ONE_BACKUP_TOKEN_SOURCE_MESSAGE: &str =
+    "set at most one of spec.backup.adminTokenSecret and spec.backup.adminTokenSecretProviderClass; \
+     the backup token has exactly one source";
 
 /// The `Tape` CustomResourceDefinition as YAML, for `kubectl apply`.
 ///
@@ -102,6 +110,15 @@ pub fn crd_yaml() -> String {
         attached > 0,
         "the peer-TLS-source-required rule (spec.peerTls.secretName, spec.peerTls.secretProviderClass) must reach the spec schema; the generated CRD changed shape"
     );
+    let attached = service_k8s::crd::add_spec_validation_rule(
+        &mut crd,
+        ONE_BACKUP_TOKEN_SOURCE_RULE,
+        ONE_BACKUP_TOKEN_SOURCE_MESSAGE,
+    );
+    assert!(
+        attached > 0,
+        "the one-backup-token-source rule must reach the spec schema; the generated CRD changed shape"
+    );
     let yaml = serde_yaml::to_string(&crd).expect("CRD serializes");
     service_k8s::crd::quote_yaml_1_1_boolean_like_strings(&yaml)
 }
@@ -120,6 +137,16 @@ mod tests {
             .iter()
             .filter_map(|r| r["rule"].as_str().map(str::to_owned))
             .collect()
+    }
+
+    #[test]
+    fn crd_yaml_attaches_one_backup_token_source_rule() {
+        let rules = spec_rule_texts();
+
+        assert!(
+            rules.iter().any(|r| r == ONE_BACKUP_TOKEN_SOURCE_RULE),
+            "crd_yaml() must attach the one-backup-token-source rule"
+        );
     }
 
     #[test]

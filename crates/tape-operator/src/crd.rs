@@ -119,7 +119,8 @@ pub struct TapeSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokens_secret_provider_class: Option<String>,
 
-    /// CSI driver name for the `tokensSecretProviderClass` projection.
+    /// CSI driver name for the `tokensSecretProviderClass` projection and the
+    /// `backup.adminTokenSecretProviderClass` projection.
     /// Defaults to the community `secrets-store.csi.k8s.io`; GKE's managed
     /// Secrets Store add-on registers `secrets-store-gke.csi.k8s.io`, so GKE
     /// instances must set that value (#2456).
@@ -240,9 +241,19 @@ pub struct TapeBackupSpec {
     /// Name of a Secret holding a bearer token with `admin` on `*`, projected
     /// into the CronJob as `TAPE_BACKUP_TOKEN` (key `token`). Required when
     /// the instance runs `auth: required` (enforced by CEL rule on the spec);
-    /// omit for `auth: disabled`.
+    /// omit for `auth: disabled`. `adminTokenSecretProviderClass` is the CSI
+    /// alternative: set one of the two, not both.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admin_token_secret: Option<String>,
+
+    /// Name of a Secrets Store CSI `SecretProviderClass` that projects a file
+    /// `token` holding the admin token, mounted read-only into the CronJob and
+    /// read through `TAPE_BACKUP_TOKEN_FILE`. The CSI driver is
+    /// `spec.tokensSecretCsiDriver` (default `secrets-store.csi.k8s.io`). At
+    /// most one of this and `adminTokenSecret` may be set (CRD rule); with
+    /// `auth: required` one of the two is required.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin_token_secret_provider_class: Option<String>,
 }
 
 /// Raft peer mTLS projection (#242, #243): the source of the peer certificate,

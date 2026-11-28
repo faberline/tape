@@ -275,10 +275,11 @@ fn log_format_serde_default_and_validation() {
 }
 
 /// #3058 E1 (extended by #243): CRD spec validation rules array contains
-/// exactly four rules in stable order: the one-token-source rule first, the
-/// backup-admin-token rule second, then the two peer TLS source rules.
+/// exactly five rules in stable order: the one-token-source rule first, the
+/// backup-admin-token rule second, then the two peer TLS source rules, then
+/// the one-backup-token-source rule (#246).
 #[test]
-fn crd_has_four_spec_validation_rules_in_order() {
+fn crd_has_five_spec_validation_rules_in_order() {
     let yaml = crd_yaml();
     let doc: serde_yaml::Value = serde_yaml::from_str(&yaml).expect("CRD parses as YAML");
     let rules = doc["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]
@@ -287,8 +288,8 @@ fn crd_has_four_spec_validation_rules_in_order() {
         .expect("spec carries validation rules");
     assert_eq!(
         rules.len(),
-        4,
-        "spec schema must carry exactly four validation rules"
+        5,
+        "spec schema must carry exactly five validation rules"
     );
     assert_eq!(
         rules[0]["rule"],
@@ -296,7 +297,7 @@ fn crd_has_four_spec_validation_rules_in_order() {
     );
     assert_eq!(
         rules[1]["rule"],
-        "!(has(self.backup) && self.auth == 'required' && !has(self.backup.adminTokenSecret))"
+        "!(has(self.backup) && self.auth == 'required' && !has(self.backup.adminTokenSecret) && !has(self.backup.adminTokenSecretProviderClass))"
     );
     assert_eq!(
         rules[2]["rule"],
@@ -305,6 +306,44 @@ fn crd_has_four_spec_validation_rules_in_order() {
     assert_eq!(
         rules[3]["rule"],
         "!has(self.peerTls) || (has(self.peerTls.secretName) != has(self.peerTls.secretProviderClass))"
+    );
+    assert_eq!(
+        rules[4]["rule"],
+        "!(has(self.backup) && has(self.backup.adminTokenSecret) && has(self.backup.adminTokenSecretProviderClass))"
+    );
+}
+
+/// #246: setting both backup token sources is rejected by a CEL rule whose
+/// message names both fields and contains no `null` guard.
+#[test]
+fn crd_rejects_both_backup_token_sources() {
+    let yaml = crd_yaml();
+    let doc: serde_yaml::Value = serde_yaml::from_str(&yaml).expect("CRD parses as YAML");
+    let rules = doc["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]
+        ["x-kubernetes-validations"]
+        .as_sequence()
+        .expect("spec carries validation rules");
+    let rule = rules
+        .iter()
+        .find(|r| {
+            r["rule"].as_str().is_some_and(|s| {
+                s.contains("has(self.backup) && has(self.backup.adminTokenSecret) && has(self.backup.adminTokenSecretProviderClass)")
+            })
+        })
+        .expect("a rule rejecting both backup token sources");
+    assert_eq!(
+        rule["rule"],
+        "!(has(self.backup) && has(self.backup.adminTokenSecret) && has(self.backup.adminTokenSecretProviderClass))"
+    );
+    assert!(
+        !rule["rule"].as_str().unwrap().contains("null"),
+        "CEL rules on nullable fields take presence tests only"
+    );
+    let message = rule["message"].as_str().expect("rule message");
+    assert!(
+        message.contains("spec.backup.adminTokenSecret")
+            && message.contains("spec.backup.adminTokenSecretProviderClass"),
+        "the message must name both fields: {message}"
     );
 }
 
@@ -328,7 +367,7 @@ fn crd_rejects_backup_without_admin_token_under_auth_required() {
         .expect("a rule covering backup admin token requirement");
     assert_eq!(
         rule["rule"],
-        "!(has(self.backup) && self.auth == 'required' && !has(self.backup.adminTokenSecret))"
+        "!(has(self.backup) && self.auth == 'required' && !has(self.backup.adminTokenSecret) && !has(self.backup.adminTokenSecretProviderClass))"
     );
     assert!(
         !rule["rule"].as_str().unwrap().contains("null"),
