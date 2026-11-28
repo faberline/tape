@@ -152,3 +152,166 @@ pub(super) fn backup_cron_job(tape: &Tape, cx: &RenderCtx) -> Option<Value> {
     );
     Some(cron)
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::Value;
+    use service_backup::ScheduledBackupPolicy;
+    use service_k8s::ClusterSpec;
+
+    use super::{BACKUP_TOKEN_MOUNT_DIR, BACKUP_TOKEN_VOLUME};
+    use crate::{AuthMode, LogFormat, Tape, TapeBackupSpec, TapeSpec};
+
+    /// A `Tape` with `spec.backup` set. The token sources and the optional
+    /// `tokensSecretCsiDriver` are passed in; the rest is fixed.
+    fn tape(secret: Option<&str>, class: Option<&str>, csi_driver: Option<&str>) -> Tape {
+        Tape::new(
+            "tape",
+            TapeSpec {
+                cluster: ClusterSpec {
+                    image: "tape:test".into(),
+                    image_pull_policy: None,
+                    shard_count: 1,
+                    replicas_per_shard: 3,
+                    voter_count: 3,
+                    resources: Default::default(),
+                },
+                storage: "10Gi".into(),
+                storage_class: None,
+                grace_secs: 10,
+                log_level: None,
+                log_format: LogFormat::default(),
+                auth: AuthMode::default(),
+                tokens_secret: None,
+                tokens_secret_provider_class: None,
+                tokens_secret_csi_driver: csi_driver.map(Into::into),
+                bootstrap_seed_uri: None,
+                body_limit_bytes: None,
+                topics: None,
+                observability: false,
+                backup: Some(TapeBackupSpec {
+                    policy: ScheduledBackupPolicy {
+                        schedule: "0 * * * *".into(),
+                        destination: "gs://tape-backups/orders".into(),
+                        retention_secs: None,
+                    },
+                    admin_token_secret: secret.map(Into::into),
+                    admin_token_secret_provider_class: class.map(Into::into),
+                }),
+                peer_tls: None,
+                service_account_name: None,
+                image_pull_secrets: Vec::new(),
+                placement: None,
+            },
+        )
+    }
+
+    /// The pod template of the rendered backup CronJob.
+    fn pod_of(tape: &Tape) -> Value {
+        let objs = crate::render::render(tape).unwrap();
+        let cron = objs
+            .into_iter()
+            .find(|o| o["kind"] == "CronJob")
+            .expect("render output has a CronJob");
+        cron["spec"]["jobTemplate"]["spec"]["template"]["spec"].clone()
+    }
+
+    fn env_of(pod: &Value) -> Vec<Value> {
+        pod["containers"][0]["env"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn env_named(pod: &Value, name: &str) -> Option<Value> {
+        env_of(pod).into_iter().find(|e| e["name"] == name)
+    }
+
+    fn token_volume(pod: &Value) -> Option<Value> {
+        pod["volumes"]
+            .as_array()?
+            .iter()
+            .find(|v| v["name"] == BACKUP_TOKEN_VOLUME)
+            .cloned()
+    }
+
+    fn token_mount(pod: &Value) -> Option<Value> {
+        pod["containers"][0]["volumeMounts"]
+            .as_array()?
+            .iter()
+            .find(|m| m["name"] == BACKUP_TOKEN_VOLUME)
+            .cloned()
+    }
+
+    #[test]
+    fn admin_token_secret_renders_env_and_no_csi_volume() {
+        let pod = pod_of(&tape(Some("tape-backup-token"), None, None));
+
+        let env = env_named(&pod, "TAPE_BACKUP_TOKEN").expect("TAPE_BACKUP_TOKEN is set");
+        assert_eq!(
+            env["valueFrom"]["secretKeyRef"]["name"],
+            "tape-backup-token"
+        );
+        assert_eq!(env["valueFrom"]["secretKeyRef"]["key"], "token");
+        assert!(env_named(&pod, "TAPE_BACKUP_TOKEN_FILE").is_none());
+        assert!(token_volume(&pod).is_none());
+        assert!(token_mount(&pod).is_none());
+    }
+
+    #[test]
+    fn provider_class_renders_csi_volume_mount_and_file_env() {
+        let pod = pod_of(&tape(None, Some("tape-backup-spc"), None));
+
+        let volume = token_volume(&pod).expect("token volume is rendered");
+        assert_eq!(volume["csi"]["driver"], "secrets-store.csi.k8s.io");
+        assert_eq!(volume["csi"]["readOnly"], true);
+        assert_eq!(
+            volume["csi"]["volumeAttributes"]["secretProviderClass"],
+            "tape-backup-spc"
+        );
+
+        let mount = token_mount(&pod).expect("token mount is rendered");
+        assert_eq!(mount["mountPath"], BACKUP_TOKEN_MOUNT_DIR);
+        assert_eq!(mount["readOnly"], true);
+
+        let file = env_named(&pod, "TAPE_BACKUP_TOKEN_FILE").expect("token file env is set");
+        assert_eq!(file["value"], "/var/run/secrets/tape-backup/token");
+        assert!(env_named(&pod, "TAPE_BACKUP_TOKEN").is_none());
+    }
+
+    #[test]
+    fn provider_class_uses_tokens_secret_csi_driver_when_set() {
+        let pod = pod_of(&tape(
+            None,
+            Some("tape-backup-spc"),
+            Some("secrets-store-gke.csi.k8s.io"),
+        ));
+
+        let volume = token_volume(&pod).expect("token volume is rendered");
+        assert_eq!(volume["csi"]["driver"], "secrets-store-gke.csi.k8s.io");
+    }
+
+    #[test]
+    fn both_token_sources_render_no_token() {
+        let pod = pod_of(&tape(
+            Some("tape-backup-token"),
+            Some("tape-backup-spc"),
+            None,
+        ));
+
+        assert!(env_named(&pod, "TAPE_BACKUP_TOKEN").is_none());
+        assert!(env_named(&pod, "TAPE_BACKUP_TOKEN_FILE").is_none());
+        assert!(token_volume(&pod).is_none());
+        assert!(token_mount(&pod).is_none());
+    }
+
+    #[test]
+    fn no_token_source_renders_no_token() {
+        let pod = pod_of(&tape(None, None, None));
+
+        assert!(env_named(&pod, "TAPE_BACKUP_TOKEN").is_none());
+        assert!(env_named(&pod, "TAPE_BACKUP_TOKEN_FILE").is_none());
+        assert!(token_volume(&pod).is_none());
+        assert!(token_mount(&pod).is_none());
+    }
+}
