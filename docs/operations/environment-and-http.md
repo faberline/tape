@@ -15,7 +15,7 @@ Copied from the retiring deployment handoff page (sections 4 and 5). Text unchan
 | Shutdown | `TAPE_DRAIN_DELAY_SECS` (`--drain-delay-secs`) — how long the node keeps serving after `/readyz` turns 503, capped by the grace budget | `5` |
 | **Auth** | `TAPE_AUTH` (`--auth`) — `off`\|`required`; `TAPE_TOKEN_REGISTRY_FILE` (`--token-registry-file`) bearer-token registry JSON; `TAPE_TOKENS` legacy/dev inline fallback | `off` |
 | **Raft HA** | `TAPE_DATA_DIR` (`--data-dir`), `TAPE_PEER_SERVICE` (`--peer-service`), `TAPE_PEERS`, plus the standard `POD_NAME`/`SHARD_COUNT`/`REPLICAS_PER_SHARD`/`VOTER_COUNT` downward-API quartet | peer-service `tape` |
-| Peer mTLS | `TAPE_PEER_TLS_CERT`/`_KEY`/`_CA`, `TAPE_PEER_MTLS=on\|off` | unset (cleartext peer transport only when mTLS is off) |
+| Peer mTLS | `TAPE_PEER_TLS_CERT`/`_KEY`/`_CA`, `TAPE_PEER_MTLS=on\|off`; the operator sets these variables from spec.peerTls | unset (cleartext peer transport only when mTLS is off) |
 | Backup | `TAPE_BACKUP_TOKEN` (`tape backup --token`) | unset |
 | **ENOSPC recovery** | `TAPE_STORAGE_FULL_REPROBE_SECS` — how often a degraded node re-probes its store directory (#2573) | `30` |
 
