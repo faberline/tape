@@ -105,3 +105,34 @@ pub fn crd_yaml() -> String {
     let yaml = serde_yaml::to_string(&crd).expect("CRD serializes");
     service_k8s::crd::quote_yaml_1_1_boolean_like_strings(&yaml)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The CEL rule texts that `crd_yaml()` attaches to the spec schema.
+    fn spec_rule_texts() -> Vec<String> {
+        let doc: serde_yaml::Value = serde_yaml::from_str(&crd_yaml()).expect("CRD parses as YAML");
+        doc["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]
+            ["x-kubernetes-validations"]
+            .as_sequence()
+            .expect("spec carries validation rules")
+            .iter()
+            .filter_map(|r| r["rule"].as_str().map(str::to_owned))
+            .collect()
+    }
+
+    #[test]
+    fn crd_yaml_attaches_both_peer_tls_rules() {
+        let rules = spec_rule_texts();
+
+        assert!(
+            rules.iter().any(|r| r == ONE_PEER_TLS_SOURCE_RULE),
+            "crd_yaml() must attach the one-peer-TLS-source rule"
+        );
+        assert!(
+            rules.iter().any(|r| r == PEER_TLS_SOURCE_REQUIRED_RULE),
+            "crd_yaml() must attach the peer-TLS-source-required rule"
+        );
+    }
+}

@@ -356,4 +356,108 @@ mod tests {
             .any(|m| m["name"] == "tape-peer-tls");
         assert!(!has_mount, "no peer TLS mount without spec.peerTls");
     }
+
+    fn peer_tls_of(
+        secret_name: Option<&str>,
+        provider_class: Option<&str>,
+        csi_driver: Option<&str>,
+    ) -> TapePeerTls {
+        TapePeerTls {
+            secret_name: secret_name.map(str::to_owned),
+            secret_provider_class: provider_class.map(str::to_owned),
+            csi_driver: csi_driver.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn peer_tls_pod_volume_secret_only_reads_a_secret() {
+        let vol = super::peer_tls_pod_volume(&peer_tls_of(Some("tape-peer"), None, None))
+            .expect("a Secret source gives a volume");
+
+        assert_eq!(vol["name"], "tape-peer-tls");
+        assert_eq!(vol["secret"]["secretName"], "tape-peer");
+        assert_eq!(vol["secret"]["defaultMode"], 288, "0o440");
+        assert!(
+            vol.get("csi").is_none(),
+            "a Secret source renders no CSI volume"
+        );
+    }
+
+    #[test]
+    fn peer_tls_pod_volume_provider_class_uses_the_default_csi_driver() {
+        let vol = super::peer_tls_pod_volume(&peer_tls_of(None, Some("tape-peer-spc"), None))
+            .expect("a SecretProviderClass source gives a volume");
+
+        assert_eq!(vol["name"], "tape-peer-tls");
+        assert_eq!(vol["csi"]["driver"], "secrets-store.csi.k8s.io");
+        assert_eq!(vol["csi"]["readOnly"], true);
+        assert_eq!(
+            vol["csi"]["volumeAttributes"]["secretProviderClass"],
+            "tape-peer-spc"
+        );
+        assert!(
+            vol.get("secret").is_none(),
+            "a CSI source renders no Secret volume"
+        );
+    }
+
+    #[test]
+    fn peer_tls_pod_volume_provider_class_uses_the_named_csi_driver() {
+        let vol = super::peer_tls_pod_volume(&peer_tls_of(
+            None,
+            Some("tape-peer-spc"),
+            Some("secrets-store-gke.csi.k8s.io"),
+        ))
+        .expect("a SecretProviderClass source gives a volume");
+
+        assert_eq!(vol["csi"]["driver"], "secrets-store-gke.csi.k8s.io");
+        assert_eq!(
+            vol["csi"]["volumeAttributes"]["secretProviderClass"],
+            "tape-peer-spc"
+        );
+    }
+
+    #[test]
+    fn peer_tls_pod_volume_both_or_neither_source_renders_nothing() {
+        assert!(
+            super::peer_tls_pod_volume(&peer_tls_of(
+                Some("tape-peer"),
+                Some("tape-peer-spc"),
+                None
+            ))
+            .is_none(),
+            "both sources give no volume"
+        );
+        assert!(
+            super::peer_tls_pod_volume(&peer_tls_of(None, None, None)).is_none(),
+            "neither source gives no volume"
+        );
+    }
+
+    #[test]
+    fn peer_tls_both_sources_render_no_peer_wiring() {
+        let sts = statefulset_of(Some(peer_tls_of(
+            Some("tape-peer"),
+            Some("tape-peer-spc"),
+            None,
+        )));
+
+        assert_eq!(env_value(&sts, "TAPE_PEER_MTLS"), None);
+        assert_eq!(env_value(&sts, "TAPE_PEER_TLS_CERT"), None);
+
+        let pod = &sts["spec"]["template"]["spec"];
+        let has_volume = pod["volumes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["name"] == "tape-peer-tls");
+        assert!(!has_volume, "both sources render no peer TLS volume");
+
+        let has_mount = pod["containers"][0]["volumeMounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["name"] == "tape-peer-tls");
+        assert!(!has_mount, "both sources render no peer TLS mount");
+    }
 }
