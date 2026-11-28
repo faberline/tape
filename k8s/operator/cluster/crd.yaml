@@ -71,7 +71,18 @@ spec:
                       Name of a Secret holding a bearer token with `admin` on `*`, projected
                       into the CronJob as `TAPE_BACKUP_TOKEN` (key `token`). Required when
                       the instance runs `auth: required` (enforced by CEL rule on the spec);
-                      omit for `auth: disabled`.
+                      omit for `auth: disabled`. `adminTokenSecretProviderClass` is the CSI
+                      alternative: set one of the two, not both.
+                    nullable: true
+                    type: string
+                  adminTokenSecretProviderClass:
+                    description: |-
+                      Name of a Secrets Store CSI `SecretProviderClass` that projects a file
+                      `token` holding the admin token, mounted read-only into the CronJob and
+                      read through `TAPE_BACKUP_TOKEN_FILE`. The CSI driver is
+                      `spec.tokensSecretCsiDriver` (default `secrets-store.csi.k8s.io`). At
+                      most one of this and `adminTokenSecret` may be set (CRD rule); with
+                      `auth: required` one of the two is required.
                     nullable: true
                     type: string
                   destination:
@@ -337,7 +348,8 @@ spec:
                 type: string
               tokensSecretCsiDriver:
                 description: |-
-                  CSI driver name for the `tokensSecretProviderClass` projection.
+                  CSI driver name for the `tokensSecretProviderClass` projection and the
+                  `backup.adminTokenSecretProviderClass` projection.
                   Defaults to the community `secrets-store.csi.k8s.io`; GKE's managed
                   Secrets Store add-on registers `secrets-store-gke.csi.k8s.io`, so GKE
                   instances must set that value (#2456).
@@ -391,12 +403,14 @@ spec:
             x-kubernetes-validations:
             - rule: '!(has(self.tokensSecret) && has(self.tokensSecretProviderClass))'
               message: set at most one of spec.tokensSecret (a Kubernetes Secret) or spec.tokensSecretProviderClass (a Secret Manager CSI projection); with both set there is no way to tell which registry is actually being served
-            - rule: '!(has(self.backup) && self.auth == ''required'' && !has(self.backup.adminTokenSecret))'
-              message: set spec.backup.adminTokenSecret when spec.auth is required, or the scheduled backup runs authenticate with no token and every run fails 401 while the instance keeps reporting Ready
+            - rule: '!(has(self.backup) && self.auth == ''required'' && !has(self.backup.adminTokenSecret) && !has(self.backup.adminTokenSecretProviderClass))'
+              message: set spec.backup.adminTokenSecret or spec.backup.adminTokenSecretProviderClass when spec.auth is required, or the scheduled backup runs authenticate with no token and every run fails 401 while the instance keeps reporting Ready
             - rule: '!(has(self.peerTls) && has(self.peerTls.secretName) && has(self.peerTls.secretProviderClass))'
               message: set at most one of spec.peerTls.secretName (a Kubernetes Secret) or spec.peerTls.secretProviderClass (a Secrets Store CSI projection); with both set there is no way to tell which peer certificate is being served
             - rule: '!has(self.peerTls) || (has(self.peerTls.secretName) != has(self.peerTls.secretProviderClass))'
               message: set exactly one of spec.peerTls.secretName or spec.peerTls.secretProviderClass when spec.peerTls is set; with neither set there is no Secret or CSI projection to mount
+            - rule: '!(has(self.backup) && has(self.backup.adminTokenSecret) && has(self.backup.adminTokenSecretProviderClass))'
+              message: set at most one of spec.backup.adminTokenSecret and spec.backup.adminTokenSecretProviderClass; the backup token has exactly one source
           status:
             description: Status subresource, written back by the reconcile loop.
             nullable: true

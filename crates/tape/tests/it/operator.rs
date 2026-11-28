@@ -77,6 +77,7 @@ fn configured_backup() -> TapeBackupSpec {
             retention_secs: None,
         },
         admin_token_secret: None,
+        admin_token_secret_provider_class: None,
     }
 }
 

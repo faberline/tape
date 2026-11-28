@@ -5,7 +5,12 @@ use serde_json::{json, Value};
 use service_k8s::render::{self, RenderCtx};
 
 use super::super::crd::Tape;
-use super::{backup_child, BACKUP_COMPONENT, CLIENT_PORT};
+use super::{backup_child, BACKUP_COMPONENT, CLIENT_PORT, PEER_TLS_DEFAULT_CSI_DRIVER};
+
+/// The CSI volume that carries the admin token from a `SecretProviderClass`.
+const BACKUP_TOKEN_VOLUME: &str = "tape-backup-token";
+/// The directory the token file is mounted in; the file is `token` in it.
+const BACKUP_TOKEN_MOUNT_DIR: &str = "/var/run/secrets/tape-backup";
 
 /// A stable, per-instance identity for scheduled backup jobs (lumen's #808
 /// pattern, adopted for #2574).
@@ -44,12 +49,15 @@ pub(super) fn backup_service_account(cx: &RenderCtx) -> Value {
 /// [`backup_service_account`], not the serving one: only this pod needs cloud
 /// object-store credentials.
 ///
-/// Auth: when `adminTokenSecret` is set the token is projected as
+/// Auth: `/admin/backup` requires `admin` on `*`. The token comes from one of
+/// two sources. When `adminTokenSecret` is set it is projected as
 /// `TAPE_BACKUP_TOKEN`, the env var `tape backup --token` already falls back
-/// to. `/admin/backup` requires `admin` on `*`. An instance running
-/// `auth: required` without this field is rejected at `kubectl apply` by the
-/// `BACKUP_NEEDS_ADMIN_TOKEN_RULE` CEL validation rule, as `auth: disabled`
-/// instances legitimately need no token.
+/// to. When `adminTokenSecretProviderClass` is set the token is read from a
+/// read-only Secrets Store CSI volume (file `token`) through
+/// `TAPE_BACKUP_TOKEN_FILE`. Setting both renders no token; the CRD rejects
+/// that. An instance running `auth: required` without either source is
+/// rejected at `kubectl apply` by the `BACKUP_NEEDS_ADMIN_TOKEN_RULE` CEL
+/// validation rule, as `auth: disabled` instances legitimately need no token.
 pub(super) fn backup_cron_job(tape: &Tape, cx: &RenderCtx) -> Option<Value> {
     let backup = tape.spec.backup.as_ref()?;
     let cron_name = backup_child(cx.name());
@@ -69,12 +77,47 @@ pub(super) fn backup_cron_job(tape: &Tape, cx: &RenderCtx) -> Option<Value> {
         args.extend(["--retention-secs".to_string(), seconds.to_string()]);
     }
 
-    let env = match &backup.admin_token_secret {
-        Some(secret) => vec![json!({
-            "name": "TAPE_BACKUP_TOKEN",
-            "valueFrom": { "secretKeyRef": { "name": secret, "key": "token" } },
-        })],
-        None => vec![],
+    let (env, volumes, volume_mounts) = match (
+        &backup.admin_token_secret,
+        &backup.admin_token_secret_provider_class,
+    ) {
+        (Some(secret), None) => (
+            vec![json!({
+                "name": "TAPE_BACKUP_TOKEN",
+                "valueFrom": { "secretKeyRef": { "name": secret, "key": "token" } },
+            })],
+            vec![],
+            vec![],
+        ),
+        (None, Some(class)) => {
+            let driver = tape
+                .spec
+                .tokens_secret_csi_driver
+                .as_deref()
+                .unwrap_or(PEER_TLS_DEFAULT_CSI_DRIVER);
+            (
+                vec![json!({
+                    "name": "TAPE_BACKUP_TOKEN_FILE",
+                    "value": format!("{BACKUP_TOKEN_MOUNT_DIR}/token"),
+                })],
+                vec![json!({
+                    "name": BACKUP_TOKEN_VOLUME,
+                    "csi": {
+                        "driver": driver,
+                        "readOnly": true,
+                        "volumeAttributes": { "secretProviderClass": class },
+                    },
+                })],
+                vec![json!({
+                    "name": BACKUP_TOKEN_VOLUME,
+                    "mountPath": BACKUP_TOKEN_MOUNT_DIR,
+                    "readOnly": true,
+                })],
+            )
+        }
+        // Both sources, or neither: the CRD rejects both, and the render never
+        // guesses between them.
+        _ => (vec![], vec![], vec![]),
     };
 
     let mut cron = render::cron_job(render::CronJob {
@@ -93,8 +136,8 @@ pub(super) fn backup_cron_job(tape: &Tape, cx: &RenderCtx) -> Option<Value> {
         args,
         env,
         env_from: vec![],
-        volumes: vec![],
-        volume_mounts: vec![],
+        volumes,
+        volume_mounts,
         service_account_name: Some(&cron_name),
         cpu: "100m",
         memory: "128Mi",

@@ -497,6 +497,7 @@ fn backup_cron_job_is_opt_in_and_invokes_the_backup_verb() {
             retention_secs: Some(604_800),
         },
         admin_token_secret: Some("tape-backup-token".into()),
+        admin_token_secret_provider_class: None,
     });
     let objects = render(&Tape::new("tape", configured)).unwrap();
 
@@ -580,6 +581,7 @@ fn backup_service_account_exists_independently_of_the_schedule() {
             retention_secs: None,
         },
         admin_token_secret: None,
+        admin_token_secret_provider_class: None,
     });
     let objects = render(&Tape::new("tape", configured)).unwrap();
     assert_eq!(
@@ -610,6 +612,7 @@ fn backup_cron_job_omits_unset_retention_and_token() {
             retention_secs: None,
         },
         admin_token_secret: None,
+        admin_token_secret_provider_class: None,
     });
     let objects = render(&Tape::new("tape", minimal)).unwrap();
     let container = &of_kind(&objects, "CronJob")["spec"]["jobTemplate"]["spec"]["template"]
@@ -629,6 +632,140 @@ fn backup_cron_job_omits_unset_retention_and_token() {
         container["env"].as_array().expect("env array").is_empty(),
         "an auth:off instance needs no admin token"
     );
+}
+
+/// #246 — `spec.backup` renders the CronJob for the given admin-token source
+/// (`adminTokenSecret` or `adminTokenSecretProviderClass`), with an optional
+/// CSI driver override.
+fn backup_objects(
+    secret: Option<&str>,
+    class: Option<&str>,
+    csi_driver: Option<&str>,
+) -> Vec<serde_json::Value> {
+    let mut tape = spec(1);
+    tape.backup = Some(TapeBackupSpec {
+        policy: service_backup::ScheduledBackupPolicy {
+            schedule: "0 * * * *".into(),
+            destination: "gs://tape-backups/orders".into(),
+            retention_secs: None,
+        },
+        admin_token_secret: secret.map(Into::into),
+        admin_token_secret_provider_class: class.map(Into::into),
+    });
+    tape.tokens_secret_csi_driver = csi_driver.map(Into::into);
+    render(&Tape::new("tape", tape)).unwrap()
+}
+
+/// The CronJob pod spec of the backup CronJob.
+fn backup_pod(objs: &[serde_json::Value]) -> &serde_json::Value {
+    &of_kind(objs, "CronJob")["spec"]["jobTemplate"]["spec"]["template"]["spec"]
+}
+
+/// The pod volume named `name`, if the pod has one.
+fn pod_volume<'a>(pod: &'a serde_json::Value, name: &str) -> Option<&'a serde_json::Value> {
+    pod["volumes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|v| v["name"] == name)
+}
+
+/// The container mount named `name`, if the container has one.
+fn container_mount<'a>(
+    container: &'a serde_json::Value,
+    name: &str,
+) -> Option<&'a serde_json::Value> {
+    container["volumeMounts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|m| m["name"] == name)
+}
+
+/// #246 — the provider-class source projects the admin token from a CSI
+/// volume (file `token`), read through `TAPE_BACKUP_TOKEN_FILE`.
+#[test]
+fn backup_token_from_provider_class_mounts_csi_file() {
+    let objs = backup_objects(None, Some("tape-backup-spc"), None);
+    let pod = backup_pod(&objs);
+    let vol = pod_volume(pod, "tape-backup-token").expect("CSI token volume");
+    assert_eq!(vol["csi"]["driver"], "secrets-store.csi.k8s.io");
+    assert_eq!(vol["csi"]["readOnly"], true);
+    assert_eq!(
+        vol["csi"]["volumeAttributes"]["secretProviderClass"],
+        "tape-backup-spc"
+    );
+
+    let container = &pod["containers"][0];
+    let mount = container_mount(container, "tape-backup-token").expect("token mount");
+    assert_eq!(mount["mountPath"], "/var/run/secrets/tape-backup");
+    assert_eq!(mount["readOnly"], true);
+
+    let env = container["env"].as_array().expect("env array");
+    assert!(
+        env.iter().any(|e| e["name"] == "TAPE_BACKUP_TOKEN_FILE"
+            && e["value"] == "/var/run/secrets/tape-backup/token"),
+        "the CSI source must point TAPE_BACKUP_TOKEN_FILE at the mounted file"
+    );
+    assert!(
+        !env.iter().any(|e| e["name"] == "TAPE_BACKUP_TOKEN"),
+        "the CSI source must not also render TAPE_BACKUP_TOKEN"
+    );
+
+    let objs = backup_objects(
+        None,
+        Some("tape-backup-spc"),
+        Some("secrets-store-gke.csi.k8s.io"),
+    );
+    let vol = pod_volume(backup_pod(&objs), "tape-backup-token").expect("CSI token volume");
+    assert_eq!(vol["csi"]["driver"], "secrets-store-gke.csi.k8s.io");
+}
+
+/// #246 (negative) — the `adminTokenSecret` source keeps `TAPE_BACKUP_TOKEN`
+/// from the Secret and adds no CSI volume.
+#[test]
+fn backup_token_secret_keeps_env_and_has_no_csi_volume() {
+    let objs = backup_objects(Some("tape-backup-token"), None, None);
+    let pod = backup_pod(&objs);
+    let container = &pod["containers"][0];
+
+    let env = container["env"].as_array().expect("env array");
+    let token = env
+        .iter()
+        .find(|e| e["name"] == "TAPE_BACKUP_TOKEN")
+        .expect("TAPE_BACKUP_TOKEN env");
+    assert_eq!(
+        token["valueFrom"]["secretKeyRef"]["name"],
+        "tape-backup-token"
+    );
+    assert_eq!(token["valueFrom"]["secretKeyRef"]["key"], "token");
+    assert!(
+        !env.iter().any(|e| e["name"] == "TAPE_BACKUP_TOKEN_FILE"),
+        "the Secret source must not set TAPE_BACKUP_TOKEN_FILE"
+    );
+    assert!(
+        pod_volume(pod, "tape-backup-token").is_none(),
+        "the Secret source must not add the CSI volume"
+    );
+    assert!(container_mount(container, "tape-backup-token").is_none());
+}
+
+/// #246 — with both token sources set the render emits no token at all: the
+/// CRD rejects that combination, and the render never guesses between them.
+#[test]
+fn backup_with_both_token_sources_renders_no_token() {
+    let objs = backup_objects(Some("tape-backup-token"), Some("tape-backup-spc"), None);
+    let pod = backup_pod(&objs);
+    let container = &pod["containers"][0];
+
+    let env = container["env"].as_array().expect("env array");
+    assert!(
+        !env.iter()
+            .any(|e| e["name"] == "TAPE_BACKUP_TOKEN" || e["name"] == "TAPE_BACKUP_TOKEN_FILE"),
+        "both sources set must render no token env"
+    );
+    assert!(pod_volume(pod, "tape-backup-token").is_none());
+    assert!(container_mount(container, "tape-backup-token").is_none());
 }
 
 /// #2574 — the committed CRD carries the `backup` properties, and has not

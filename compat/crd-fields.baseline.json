@@ -3,6 +3,7 @@
     "auth",
     "backup",
     "backup.adminTokenSecret",
+    "backup.adminTokenSecretProviderClass",
     "backup.destination",
     "backup.retentionSecs",
     "backup.schedule",
