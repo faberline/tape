@@ -17,8 +17,6 @@ ignore = [
     "RUSTSEC-2025-0134",
     # unsafe-libyaml 0.2.11, pinned by serde_yaml 0.9.34 (no patched release)
     "RUSTSEC-2024-0449",
-    # chrono 0.4.44, pinned by service-backup, service-k8s and storage-object of faberline/core v0.5.4 (no patched release)
-    "RUSTSEC-2026-0543",
 ]
 
 [licenses]
