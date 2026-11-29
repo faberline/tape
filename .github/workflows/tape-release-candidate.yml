@@ -598,7 +598,7 @@ jobs:
       id-token: write
       contents: read
       packages: read
-    uses: faberline/aw/.github/workflows/gke-test.yml@8d6f37d733d402efe7a8b1efee61aa6cc4f81e99
+    uses: faberline/aw/.github/workflows/gke-test.yml@4418dec403edb539db4385418c78e2ed607b5843
     with:
       image: ${{ needs.ghcr-image-and-attest.outputs.image_repo }}@${{ needs.ghcr-image-and-attest.outputs.root_digest }}
       image-name: ghcr.io/faberline/tape
@@ -613,7 +613,7 @@ jobs:
         E2E_EXPECTED_RUNTIME_DIGEST=${{ needs.ghcr-image-and-attest.outputs.amd64_digest }}
         E2E_PREVIOUS_IMAGE=${{ needs.identity.outputs.previous_image }}
       evidence-suffix: ${{ matrix.suite }}
-      aw-ref: 8d6f37d733d402efe7a8b1efee61aa6cc4f81e99
+      aw-ref: 4418dec403edb539db4385418c78e2ed607b5843
 
   # GKE runs linux/amd64 only. The Rust suite e2e::image starts the
   # candidate's arm64 child with docker on GitHub's arm64 runner.
