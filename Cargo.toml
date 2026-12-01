@@ -57,7 +57,7 @@ rig = { git = "https://github.com/faberline/rig", rev = "1fbe487eb4a94d745447227
 # lockfile stays single-versioned.
 anyhow = "1.0"
 # Benchmark-only: tape-bench's `jetstream-benchmark` feature.
-async-nats = "0.38"
+async-nats = { version = "0.53", default-features = false, features = ["jetstream", "ring", "server_2_10"] }
 axum = { version = "0.8", features = ["ws"] }
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "string", "env"] }
