@@ -74,5 +74,15 @@ Dispatching `tape-release.yml` creates the release. It needs the owner's approva
 
 Two commands check the receipt. Neither makes it.
 
-- `scripts/verify-release-artifacts.sh` with `--mode candidate`, `--gke-receipt <path>` and `--gke-receipt-sidecar <path>`. Its usage block lists the other required options.
+- `scripts/verify-release-artifacts.sh`, with the required options of its usage block (`--repo`, `--tag`, `--commit`, `--candidate-run-id`, `--candidate-run-attempt`, `--mode candidate`):
+
+  ```bash
+  scripts/verify-release-artifacts.sh \
+    --repo faberline/tape --tag tape@<version> --commit <40-hex commit> \
+    --candidate-run-id <run id> --candidate-run-attempt <run attempt> \
+    --mode candidate \
+    --gke-receipt <path>/tape-gke-receipt.json \
+    --gke-receipt-sidecar <path>/tape-gke-receipt.json.sha256
+  ```
+
 - `python3 scripts/verify-release-contract.py --self-test`
