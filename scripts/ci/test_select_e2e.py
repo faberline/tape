@@ -58,6 +58,9 @@ class SelectTests(unittest.TestCase):
     def test_unknown_path_selects_every_suite(self):
         self.assertEqual(pr("brand_new_dir/file.txt"), (BOTH, True))
 
+    def test_release_free_gates_workflow_starts_nothing(self):
+        self.assertEqual(pr(".github/workflows/release-free-gates.yml"), ([], False))
+
     def test_union_of_paths(self):
         self.assertEqual(
             pr("docs/a.md", "crates/tape/tests/it/e2e/operator_ha.rs", "crates/tape/tests/it/e2e/operator_recovery.rs"),
@@ -139,6 +142,48 @@ class WorkflowContractTests(unittest.TestCase):
     def test_resolve_accepts_exactly_the_known_suites(self):
         for suite in sel.SUITES:
             self.assertIn(f'. == "{suite}"', self.ci)
+
+
+GATE_COMMANDS = [
+    "bash scripts/raft_soak.sh",
+    "bash scripts/raft-implementor-build.sh",
+    "bash scripts/faberline-core-test.sh service-k8s storage-durable service-backup raft-core raft-runtime",
+    "python3 scripts/verify-release-contract.py --self-test",
+]
+
+
+class ReleaseFreeGatesTests(unittest.TestCase):
+    script = ROOT / "scripts" / "release-free-gates.sh"
+    workflow = ROOT / ".github" / "workflows" / "release-free-gates.yml"
+
+    def test_list_prints_the_four_gates_in_order(self):
+        result = subprocess.run(
+            ["bash", str(self.script), "--list"], capture_output=True, text=True, check=True
+        )
+        self.assertEqual(result.stdout.splitlines(), GATE_COMMANDS)
+        self.assertEqual(result.stderr, "")
+
+    def test_unknown_argument_exits_2(self):
+        result = subprocess.run(
+            ["bash", str(self.script), "--bogus"], capture_output=True, text=True
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("usage:", result.stderr)
+
+    def test_script_is_executable_and_strict(self):
+        self.assertTrue(os.access(self.script, os.X_OK))
+        self.assertIn("set -euo pipefail", self.script.read_text())
+
+    def test_workflow_runs_the_script_on_main_pushes_only(self):
+        text = self.workflow.read_text()
+        for needle in ["push:", "branches: [main]", "workflow_dispatch:", "run: bash scripts/release-free-gates.sh"]:
+            self.assertIn(needle, text)
+        self.assertNotIn("pull_request", text)
+        self.assertNotIn("gke-test.yml", text)
+
+    def test_ci_workflow_is_not_changed_by_the_gate_workflow(self):
+        ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
+        self.assertNotIn("release-free-gates", ci)
 
 
 if __name__ == "__main__":

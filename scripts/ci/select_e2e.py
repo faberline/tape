@@ -35,7 +35,7 @@ RULES = [
     (r"^k8s/overlays/(dev|staging|prod|template)/", [], False, "an overlay that gke-test does not use"),
     (r"^crates/tape/tests/it/e2e/", [], False, "a suite that ci does not run"),
     (r"^(docs|clients|scripts|acceptance|benchmarks|compat|\.cargo)/", [], False, "documents, clients and scripts"),
-    (r"^\.github/workflows/tape-release(-candidate)?\.yml$", [], False, "the release workflows"),
+    (r"^\.github/workflows/(tape-release(-candidate)?|release-free-gates)\.yml$", [], False, "the release workflows"),
     (r"^crates/", [], False, "Rust code: covered by the test jobs; main runs every suite"),
     (r"^[A-Za-z0-9_.-]+\.(md|toml|lock|txt)$", [], False, "a root document or config"),
     (r"^(Dockerfile|Dockerfile\.release|Dockerfile\.dockerignore|LICENSE|build\.sh|install\.sh)$", [], False, "a release or install file"),

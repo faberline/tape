@@ -84,6 +84,14 @@ Two options exist:
 
 This page starts no paid run and gives no approval. `operator_upgrade` last failed on GKE in run 44305850703 (tape#210). Pull request 212 fixed it. No GKE run has proved the fix yet.
 
+## The four free gates
+
+- The command is `bash scripts/release-free-gates.sh`. It runs, in this order: `bash scripts/raft_soak.sh`, `bash scripts/raft-implementor-build.sh`, `bash scripts/faberline-core-test.sh service-k8s storage-durable service-backup raft-core raft-runtime` and `python3 scripts/verify-release-contract.py --self-test`.
+- `bash scripts/release-free-gates.sh --list` prints the four commands and runs nothing.
+- The workflow `.github/workflows/release-free-gates.yml` runs the command on each push to `main` and on `workflow_dispatch`. It starts no GKE node and costs no GKE money.
+- The result on the current `main` is in the runs of that workflow: `https://github.com/faberline/tape/actions/workflows/release-free-gates.yml`.
+- The four gates last passed on 2026-11-18, before this workflow existed. A run on the current `main` replaces that date.
+
 ## Make the four inputs of tape-release.yml
 
 After the receipt exists, run these commands in the folder that holds `tape-gke-receipt.json` and `tape-gke-receipt.json.sha256`:
