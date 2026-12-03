@@ -450,6 +450,27 @@ def check_contract(candidate: str, promotion: str) -> None:
     )
     if tape_commands != TAPE_GATES:
         fail("candidate Tape gate execution set changed")
+    previous_fetch = (
+        'scripts/ci/fetch_previous_tape.sh "$RUNNER_TEMP/tape-previous"',
+        'echo "TAPE_PREVIOUS_BIN=$RUNNER_TEMP/tape-previous" >> "$GITHUB_ENV"',
+    )
+    gate_markers = (
+        "cargo test --locked --workspace",
+        "cargo test --locked -p tape --features operator,backup",
+    )
+    for job_id in sorted(job_ids(candidate)):
+        block = job_block(candidate, job_id)
+        positions = [block.find(marker) for marker in gate_markers if marker in block]
+        if not positions:
+            continue
+        position = min(positions)
+        if "- name: Fetch the previous release binary" not in block:
+            fail(f"candidate job {job_id} runs the it tests without the previous release binary step")
+        fetch = step_block(block, "Fetch the previous release binary")
+        if exact_commands(run_script(fetch)) != previous_fetch:
+            fail(f"candidate job {job_id} does not set TAPE_PREVIOUS_BIN from the previous release image")
+        if block.find("- name: Fetch the previous release binary") > position:
+            fail(f"candidate job {job_id} fetches the previous release binary after the tests")
     library_commands = exact_commands(
         run_script(step_block(job_block(candidate, "verify-libraries"), "Run required service and Raft library gates without GKE"))
     )
@@ -864,6 +885,15 @@ def self_test() -> None:
             replace_once(candidate, "          bash scripts/faberline-core-test.sh service-k8s storage-durable service-backup raft-core raft-runtime\n", "          # bash scripts/faberline-core-test.sh service-k8s storage-durable service-backup raft-core raft-runtime\n", "missing-library-gate"),
             promotion,
         ),
+        "gate-job-drops-previous-binary": (
+            replace_once(
+                candidate,
+                '      - name: Fetch the previous release binary\n        shell: bash\n        run: |\n          set -euo pipefail\n          scripts/ci/fetch_previous_tape.sh "$RUNNER_TEMP/tape-previous"\n          echo "TAPE_PREVIOUS_BIN=$RUNNER_TEMP/tape-previous" >> "$GITHUB_ENV"\n',
+                "",
+                "gate-job-drops-previous-binary",
+            ),
+            promotion,
+        ),
         "gke-e2e-aw-ref-drift": (
             replace_once(candidate, "      aw-ref: 05b83b1f7fe58ee57fb4390f71c3900aa12fdbff\n", "      aw-ref: main\n", "gke-e2e-aw-ref-drift"),
             promotion,
@@ -1249,7 +1279,7 @@ def self_test() -> None:
     for path, before in original_hashes.items():
         if sha256(path) != before:
             fail(f"self-test did not restore {path.relative_to(ROOT)} byte for byte")
-    print("release contract self-test passed: positive fixture plus 44 negative mutations")
+    print("release contract self-test passed: positive fixture plus 45 negative mutations")
 
 
 def main() -> None:

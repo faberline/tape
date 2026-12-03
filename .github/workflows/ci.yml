@@ -46,6 +46,11 @@ jobs:
         run: |
           python3 scripts/ci/check_aw_gke_pin.py
           cd scripts/ci && python3 -m unittest test_check_aw_gke_pin test_select_e2e
+      # The free contract check of the release workflows. The free-gate workflow runs only on main, so the pull request runs it here (issue 278).
+      - name: Check the release contract
+        run: |
+          python3 scripts/verify-release-contract.py
+          python3 scripts/verify-release-contract.py --self-test
       # Chooses the e2e jobs and the GKE suites from the changed paths (scripts/ci/select_e2e.py; its summary lists the rule of each path).
       - name: Select the e2e jobs
         id: select
