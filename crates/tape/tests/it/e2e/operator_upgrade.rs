@@ -7,13 +7,13 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
 use super::{
-    append, assert_pods_run, assert_version, container, endpoint, evidence, kubectl, kubectl_json,
-    replay_all_ids, required_env, wait_for, wait_healthy, Expected,
+    assert_pods_run, assert_version, container, endpoint, evidence, kubectl, kubectl_json,
+    replay_all_ids, required_env, try_kubectl, wait_for, wait_healthy, Expected,
 };
 
 const SUITE: &str = "operator_upgrade";
@@ -25,6 +25,8 @@ const SERVER_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const ROLLOUT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const GRACE_SECS: u64 = 10;
 const BEFORE_COUNT: usize = 20;
+/// A group that was just scheduled may have no raft leader for a while (a node pool scale-up). Same value as operator_ha and operator_nodeloss.
+const APPEND_SETTLE_TIMEOUT: Duration = Duration::from_secs(4 * 60);
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "e2e: needs E2E_ENDPOINT"]
@@ -86,7 +88,7 @@ async fn rolling_image_upgrade_loses_no_data() {
 
     // Publish while the group runs the previous release.
     for n in 1..=BEFORE_COUNT {
-        append(&http, &base, TOPIC, &format!("up-{n:04}")).await;
+        append_when_settled(&http, &base, TOPIC, &format!("up-{n:04}"), &pods).await;
     }
 
     // Keep publishing through the upgrade.
@@ -182,7 +184,7 @@ async fn rolling_image_upgrade_loses_no_data() {
     );
 
     // The group still accepts writes after the upgrade.
-    append(&http, &base, TOPIC, "up-after").await;
+    append_when_settled(&http, &base, TOPIC, "up-after", &server_names()).await;
     let got = replay_all_ids(&http, &base, TOPIC).await;
     assert_eq!(
         got.last().map(String::as_str),
@@ -269,6 +271,77 @@ fn server_pods() -> Vec<Value> {
         .unwrap_or_default()
 }
 
+/// The names of the live server pods.
+fn server_names() -> Vec<String> {
+    server_pods()
+        .iter()
+        .filter_map(|pod| pod["metadata"]["name"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// True only for the 503 that the server returns while a raft proposal cannot
+/// reach a leader yet. Every other error is not transient.
+fn is_transient_raft_error(status: u16, body: &Value) -> bool {
+    status == 503 && body["error"] == "raft_unavailable"
+}
+
+/// Appends `{"id": id}` like `super::append`, but retries only the transient
+/// `raft_unavailable` 503, for at most `APPEND_SETTLE_TIMEOUT`. Any other
+/// error panics at once. On the final failure it prints the server logs.
+async fn append_when_settled(
+    http: &reqwest::Client,
+    base: &str,
+    topic: &str,
+    id: &str,
+    pods: &[String],
+) {
+    let deadline = Instant::now() + APPEND_SETTLE_TIMEOUT;
+    let mut last = String::from("no attempt");
+    loop {
+        if Instant::now() >= deadline {
+            dump_server_logs(pods);
+            panic!("append {id}: still failing after {APPEND_SETTLE_TIMEOUT:?}; last saw: {last}");
+        }
+        match http
+            .post(format!("{base}/topics/{topic}/append"))
+            .json(&json!({ "payload": { "id": id } }))
+            .send()
+            .await
+        {
+            Err(err) => last = err.to_string(),
+            Ok(response) => {
+                let status = response.status();
+                let body: Value = response
+                    .json()
+                    .await
+                    .unwrap_or_else(|err| panic!("append {id}: {err}"));
+                if status.is_success() {
+                    assert_eq!(
+                        body["payload"]["id"], id,
+                        "append {id} echoes the payload: {body}"
+                    );
+                    return;
+                }
+                if !is_transient_raft_error(status.as_u16(), &body) {
+                    panic!("append {id}: {status} {body}");
+                }
+                last = format!("{status} {body}");
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+/// Prints the last 200 lines of the server container of each pod. Runs only on
+/// a failure path, so it never panics.
+fn dump_server_logs(pods: &[String]) {
+    for pod in pods {
+        let out = try_kubectl(&["logs", pod, "-c", "server", "--tail=200"])
+            .unwrap_or_else(|err| format!("kubectl logs failed: {err}"));
+        eprintln!("--- logs {pod} ---\n{out}");
+    }
+}
+
 fn is_ready(pod: &Value) -> bool {
     pod["status"]["conditions"].as_array().is_some_and(|all| {
         all.iter()
@@ -297,10 +370,55 @@ fn wait_ready_pods(want: usize, timeout: Duration) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::check_no_loss;
+    use super::{check_no_loss, is_transient_raft_error, APPEND_SETTLE_TIMEOUT};
+    use serde_json::json;
+    use std::time::Duration;
 
     fn ids(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| value.to_string()).collect()
+    }
+
+    #[test]
+    fn raft_unavailable_503_is_transient() {
+        assert!(is_transient_raft_error(
+            503,
+            &json!({"error": "raft_unavailable", "message": "x"})
+        ));
+    }
+
+    #[test]
+    fn other_errors_are_not_transient() {
+        assert!(!is_transient_raft_error(503, &json!({"error": "other"})));
+        assert!(!is_transient_raft_error(
+            500,
+            &json!({"error": "raft_unavailable"})
+        ));
+        assert!(!is_transient_raft_error(400, &json!({})));
+    }
+
+    #[test]
+    fn append_settle_timeout_covers_a_node_pool_scale_up() {
+        assert_eq!(APPEND_SETTLE_TIMEOUT, Duration::from_secs(4 * 60));
+    }
+
+    #[test]
+    fn upgrade_test_appends_only_through_append_when_settled() {
+        let src = include_str!("operator_upgrade.rs");
+        let start = src
+            .find(&["async fn rolling_image_upgrade", "_loses_no_data"].concat())
+            .expect("test fn present");
+        let body = &src[start..];
+        let end = body.find("\n}\n").expect("end of fn");
+        let body = &body[..end];
+        assert!(
+            !body.contains(&["append(", "&http"].concat()),
+            "plain append call left in the upgrade test"
+        );
+        assert_eq!(
+            body.matches("append_when_settled(").count(),
+            2,
+            "the loop and the final write must both use append_when_settled"
+        );
     }
 
     #[test]
