@@ -133,7 +133,8 @@ async fn rolling_image_upgrade_loses_no_data() {
             }
             assert!(
             pods.len() != 3 || not_ready <= 1,
-            "{not_ready} of 3 server pods are not Ready at once; a pod-by-pod rollout keeps a quorum"
+            "{not_ready} of 3 server pods are not Ready at once; a pod-by-pod rollout keeps a quorum. Not Ready: {}",
+            not_ready_report(&pods)
         );
             if all_candidate && not_ready == 0 {
                 Ok(uids.clone())
@@ -349,6 +350,45 @@ fn is_ready(pod: &Value) -> bool {
     })
 }
 
+/// One entry per pod that is not Ready: its name, the status and reason of
+/// its Ready condition, its restart count and the reason of its last
+/// container termination. Empty when every pod is Ready.
+fn not_ready_report(pods: &[Value]) -> String {
+    pods.iter()
+        .filter(|pod| !is_ready(pod))
+        .map(|pod| {
+            let name = pod["metadata"]["name"].as_str().unwrap_or("?");
+            let ready = pod["status"]["conditions"]
+                .as_array()
+                .and_then(|all| all.iter().find(|c| c["type"] == "Ready"));
+            let status = ready
+                .and_then(|c| c["status"].as_str())
+                .unwrap_or("missing");
+            let reason = ready
+                .and_then(|c| c["reason"].as_str())
+                .unwrap_or("none");
+            let statuses = pod["status"]["containerStatuses"].as_array();
+            let restarts: u64 = statuses
+                .map(|all| {
+                    all.iter()
+                        .filter_map(|s| s["restartCount"].as_u64())
+                        .sum()
+                })
+                .unwrap_or(0);
+            let last = statuses
+                .and_then(|all| {
+                    all.iter()
+                        .find_map(|s| s["lastState"]["terminated"]["reason"].as_str())
+                })
+                .unwrap_or("none");
+            format!(
+                "{name} (Ready={status}, reason={reason}, restarts={restarts}, last terminated={last})"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Waits until exactly `want` live server pods exist and all are Ready.
 /// Returns their names, sorted.
 fn wait_ready_pods(want: usize, timeout: Duration) -> Vec<String> {
@@ -370,7 +410,7 @@ fn wait_ready_pods(want: usize, timeout: Duration) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{check_no_loss, is_transient_raft_error, APPEND_SETTLE_TIMEOUT};
+    use super::{check_no_loss, is_transient_raft_error, not_ready_report, APPEND_SETTLE_TIMEOUT};
     use serde_json::json;
     use std::time::Duration;
 
@@ -460,5 +500,66 @@ mod tests {
             err.contains("\"z\""),
             "message must name the extra id: {err}"
         );
+    }
+
+    #[test]
+    fn not_ready_report_names_each_pod_and_the_oom_kill() {
+        let pods = vec![
+            json!({
+                "metadata": {"name": "tape-0"},
+                "status": {
+                    "conditions": [{"type": "Ready", "status": "False", "reason": "ContainersNotReady"}],
+                    "containerStatuses": [{"name": "server", "restartCount": 0}]
+                }
+            }),
+            json!({
+                "metadata": {"name": "tape-1"},
+                "status": {
+                    "conditions": [{"type": "Ready", "status": "False", "reason": "ContainersNotReady"}],
+                    "containerStatuses": [{
+                        "name": "server",
+                        "restartCount": 1,
+                        "lastState": {"terminated": {"reason": "OOMKilled"}}
+                    }]
+                }
+            }),
+            json!({
+                "metadata": {"name": "tape-2"},
+                "status": {"conditions": [{"type": "Ready", "status": "True"}]}
+            }),
+        ];
+        assert_eq!(
+            not_ready_report(&pods),
+            "tape-0 (Ready=False, reason=ContainersNotReady, restarts=0, last terminated=none), \
+             tape-1 (Ready=False, reason=ContainersNotReady, restarts=1, last terminated=OOMKilled)"
+        );
+    }
+
+    #[test]
+    fn not_ready_report_is_empty_when_all_pods_are_ready() {
+        let pods = vec![
+            json!({"metadata": {"name": "tape-0"}, "status": {"conditions": [{"type": "Ready", "status": "True"}]}}),
+            json!({"metadata": {"name": "tape-1"}, "status": {"conditions": [{"type": "Ready", "status": "True"}]}}),
+        ];
+        assert_eq!(not_ready_report(&pods), "");
+    }
+
+    #[test]
+    fn not_ready_report_handles_missing_status() {
+        let pods = vec![json!({"metadata": {"name": "tape-9"}})];
+        assert_eq!(
+            not_ready_report(&pods),
+            "tape-9 (Ready=missing, reason=none, restarts=0, last terminated=none)"
+        );
+    }
+
+    #[test]
+    fn gke_test_cr_gives_server_pods_one_gibibyte() {
+        const CR: &str = include_str!("../../../../../k8s/overlays/gke-test/tape-cr.yaml");
+        assert!(
+            CR.contains("    memory: 1Gi\n"),
+            "gke-test CR must set memory 1Gi"
+        );
+        assert!(!CR.contains("512Mi"), "gke-test CR must not keep 512Mi");
     }
 }
