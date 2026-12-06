@@ -1,0 +1,23 @@
+{
+  "ok": true,
+  "schema": "tape.gke-suite-result/v1",
+  "steps": [
+    {
+      "receipt_field": "gcs_backup",
+      "step": "backup done"
+    },
+    {
+      "receipt_field": "cold_restore_from_backup",
+      "step": "restored"
+    },
+    {
+      "receipt_field": "bootstrap_seed_uri_restart",
+      "step": "restart with the seed uri still set"
+    },
+    {
+      "receipt_field": "seed_cleared_rolling_restart_retention",
+      "step": "seed cleared, rolling restart keeps the events"
+    }
+  ],
+  "suite": "operator_restore"
+}

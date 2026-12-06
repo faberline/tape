@@ -1,0 +1,19 @@
+{
+  "ok": true,
+  "schema": "tape.gke-suite-result/v1",
+  "steps": [
+    {
+      "receipt_field": "topology_1_to_3",
+      "step": "scaled tape to 3 replicas"
+    },
+    {
+      "receipt_field": "raft_failover",
+      "step": "survivor became raft leader"
+    },
+    {
+      "receipt_field": "post_failover_write_committed",
+      "step": "every replica replayed identical events after rejoin"
+    }
+  ],
+  "suite": "operator_ha"
+}
