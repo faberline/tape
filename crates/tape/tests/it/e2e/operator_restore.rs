@@ -11,8 +11,8 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use super::{
-    append, assert_replay, endpoint, evidence, kubectl, kubectl_json, required_env, try_kubectl,
-    wait_for, wait_healthy,
+    append, assert_replay, endpoint, evidence, kubectl, kubectl_json, receipt_evidence,
+    required_env, try_kubectl, wait_for, wait_healthy,
 };
 
 const SUITE: &str = "operator_restore";
@@ -111,7 +111,13 @@ async fn backup_destroy_restore_brings_every_offset_back() {
     let log = kubectl(&["logs", &format!("job/{BACKUP_JOB}")]);
     let key = backup_object_key(&log).unwrap_or_else(|e| panic!("{e}: {log}"));
     let seed = seed_uri(&bucket, &key);
-    evidence(SUITE, "backup done", json!({ "key": key, "seed": seed }));
+    // The receipt holds no bucket name, object key or seed URI.
+    receipt_evidence(
+        SUITE,
+        "backup done",
+        "gcs_backup",
+        json!({ "backup_job": BACKUP_JOB }),
+    );
 
     // f. Save the CR and the PVCs as they are now.
     let saved = kubectl_json(&["get", "tape", TAPE]);
@@ -214,10 +220,11 @@ async fn backup_destroy_restore_brings_every_offset_back() {
 
     // j. Every offset 0..N is back, in order.
     assert_replay(&http, &base, TOPIC, &want).await;
-    evidence(
+    receipt_evidence(
         SUITE,
         "restored",
-        json!({ "count": COUNT, "seed": seed, "pods": restored_pods, "service_account": RESTORE_SA }),
+        "cold_restore_from_backup",
+        json!({ "count": COUNT, "pods": restored_pods, "service_account": RESTORE_SA }),
     );
 
     // k. The restored group still accepts writes.
@@ -229,6 +236,59 @@ async fn backup_destroy_restore_brings_every_offset_back() {
         SUITE,
         "writes after restore",
         json!({ "topic": TOPIC, "ids": ["r-after"] }),
+    );
+
+    // l. Restart one restored pod with the seed still set. The volume is not
+    // empty, so the seed is skipped and every event replays.
+    kubectl(&[
+        "delete",
+        "pod",
+        restored_pods[0].as_str(),
+        "--grace-period=1",
+        "--wait=true",
+    ]);
+    wait_ready_pods(3, SERVER_TIMEOUT);
+    wait_healthy(&http, &base, SERVER_TIMEOUT).await;
+    assert_replay(&http, &base, TOPIC, &after).await;
+    receipt_evidence(
+        SUITE,
+        "restart with the seed uri still set",
+        "bootstrap_seed_uri_restart",
+        json!({ "topic": TOPIC, "count": after.len() }),
+    );
+
+    // m. Clear the seed, then roll every pod. The wait must see new pods:
+    // Ready alone passes before the operator starts the rollout. All offsets
+    // must still replay.
+    let before: Value = kubectl_json(&["get", "pods", "-l", SERVER_LABEL]);
+    let old_pod_uids: Vec<String> = before["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p["metadata"]["uid"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(
+        old_pod_uids.len(),
+        3,
+        "server pods before the roll: {old_pod_uids:?}"
+    );
+    kubectl(&[
+        "patch",
+        "tape",
+        TAPE,
+        "--type=json",
+        "-p",
+        r#"[{"op":"remove","path":"/spec/bootstrapSeedUri"}]"#,
+    ]);
+    wait_rolled_out(&old_pod_uids, 3, RESTORE_TIMEOUT);
+    wait_ready_pods(3, RESTORE_TIMEOUT);
+    wait_healthy(&http, &base, RESTORE_TIMEOUT).await;
+    assert_replay(&http, &base, TOPIC, &after).await;
+    receipt_evidence(
+        SUITE,
+        "seed cleared, rolling restart keeps the events",
+        "seed_cleared_rolling_restart_retention",
+        json!({ "topic": TOPIC, "count": after.len(), "rolled_pods": old_pod_uids.len() }),
     );
 }
 
@@ -294,6 +354,79 @@ fn wait_ready_pods(want: usize, timeout: Duration) -> Vec<String> {
     })
 }
 
+/// Waits until the StatefulSet has rolled out and `want` live server pods are
+/// Ready with uids that were not in `old_uids` (the pods before the restart).
+fn wait_rolled_out(old_uids: &[String], want: usize, timeout: Duration) {
+    wait_for(
+        &format!("{want} server pods replaced after the seed was cleared"),
+        timeout,
+        || {
+            let pods: Value = try_kubectl(&["get", "pods", "-l", SERVER_LABEL, "-o", "json"])
+                .and_then(|out| serde_json::from_str(&out).map_err(|e| format!("not JSON: {e}")))?;
+            let sts: Value = try_kubectl(&["get", "statefulset", TAPE, "-o", "json"])
+                .and_then(|out| serde_json::from_str(&out).map_err(|e| format!("not JSON: {e}")))?;
+            rolled_out(&pods, &sts, old_uids, want)
+        },
+    );
+}
+
+/// True only when every live server pod is a new one, Ready, and the
+/// StatefulSet has rolled to its update revision with `want` pods. An old
+/// uid or an unfinished rollout is an error, so a wait cannot pass early.
+fn rolled_out(
+    pods: &Value,
+    statefulset: &Value,
+    old_uids: &[String],
+    want: usize,
+) -> Result<(), String> {
+    let live: Vec<&Value> = pods["items"]
+        .as_array()
+        .map(|all| {
+            all.iter()
+                .filter(|p| p["metadata"]["deletionTimestamp"].is_null())
+                .collect()
+        })
+        .unwrap_or_default();
+    if live.len() != want {
+        return Err(format!("{} live pods, want {want}", live.len()));
+    }
+    for pod in &live {
+        let uid = pod["metadata"]["uid"].as_str().unwrap_or_default();
+        if old_uids.iter().any(|old| old == uid) {
+            return Err(format!("pod {uid} is still an old pod"));
+        }
+    }
+    let ready = live
+        .iter()
+        .filter(|pod| {
+            pod["status"]["conditions"].as_array().is_some_and(|all| {
+                all.iter()
+                    .any(|c| c["type"] == "Ready" && c["status"] == "True")
+            })
+        })
+        .count();
+    if ready != want {
+        return Err(format!("{ready} Ready pods, want {want}"));
+    }
+    let status = &statefulset["status"];
+    let generation = statefulset["metadata"]["generation"].as_u64();
+    if status["observedGeneration"].as_u64() != generation {
+        return Err("StatefulSet generation not observed yet".to_owned());
+    }
+    let current = status["currentRevision"].as_str().unwrap_or_default();
+    let update = status["updateRevision"].as_str().unwrap_or_default();
+    if current.is_empty() || current != update {
+        return Err(format!("revision {current} != update {update}"));
+    }
+    for field in ["updatedReplicas", "readyReplicas"] {
+        let got = status[field].as_u64().unwrap_or(0);
+        if got != want as u64 {
+            return Err(format!("{field} {got} != {want}"));
+        }
+    }
+    Ok(())
+}
+
 /// The PVCs of the group as (name, uid), sorted by name.
 fn pvc_items() -> Vec<(String, String)> {
     let pvcs = kubectl_json(&["get", "pvc", "-l", "app.kubernetes.io/instance=tape"]);
@@ -321,7 +454,99 @@ fn pvc_names() -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{backup_object_key, seed_uri};
+    use super::{backup_object_key, rolled_out, seed_uri};
+    use serde_json::{json, Value};
+
+    fn old_uids() -> Vec<String> {
+        ["old-1", "old-2", "old-3"]
+            .iter()
+            .map(|uid| (*uid).to_owned())
+            .collect()
+    }
+
+    /// Server pods with the given uids, all Ready and none deleting.
+    fn pods(uids: &[&str]) -> Value {
+        let items: Vec<Value> = uids
+            .iter()
+            .map(|uid| {
+                json!({
+                    "metadata": { "name": uid, "uid": uid, "deletionTimestamp": null },
+                    "status": { "conditions": [{ "type": "Ready", "status": "True" }] }
+                })
+            })
+            .collect();
+        json!({ "items": items })
+    }
+
+    /// The StatefulSet status of a finished rollout to `updated` pods.
+    fn statefulset(updated: u64, ready: u64) -> Value {
+        json!({
+            "metadata": { "generation": 2 },
+            "status": {
+                "observedGeneration": 2,
+                "replicas": 3,
+                "currentRevision": "tape-new",
+                "updateRevision": "tape-new",
+                "updatedReplicas": updated,
+                "readyReplicas": ready
+            }
+        })
+    }
+
+    #[test]
+    fn rolled_out_accepts_three_new_ready_pods() {
+        let result = rolled_out(
+            &pods(&["new-1", "new-2", "new-3"]),
+            &statefulset(3, 3),
+            &old_uids(),
+            3,
+        );
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[test]
+    fn rolled_out_refuses_a_pod_that_kept_its_uid() {
+        let result = rolled_out(
+            &pods(&["old-1", "new-2", "new-3"]),
+            &statefulset(3, 3),
+            &old_uids(),
+            3,
+        );
+        assert!(result.is_err(), "an old pod must not pass");
+    }
+
+    #[test]
+    fn rolled_out_refuses_an_unfinished_rollout() {
+        let result = rolled_out(
+            &pods(&["new-1", "new-2", "new-3"]),
+            &statefulset(2, 3),
+            &old_uids(),
+            3,
+        );
+        assert!(result.is_err(), "updatedReplicas 2 of 3 must not pass");
+    }
+
+    #[test]
+    fn rolled_out_refuses_a_revision_that_is_not_updated() {
+        let mut sts = statefulset(3, 3);
+        sts["status"]["currentRevision"] = json!("tape-old");
+        let result = rolled_out(&pods(&["new-1", "new-2", "new-3"]), &sts, &old_uids(), 3);
+        assert!(
+            result.is_err(),
+            "currentRevision != updateRevision must not pass"
+        );
+    }
+
+    #[test]
+    fn rolled_out_refuses_too_few_pods() {
+        let result = rolled_out(
+            &pods(&["new-1", "new-2"]),
+            &statefulset(3, 3),
+            &old_uids(),
+            3,
+        );
+        assert!(result.is_err(), "2 live pods of 3 must not pass");
+    }
 
     #[test]
     fn backup_object_key_reads_the_pretty_json() {
