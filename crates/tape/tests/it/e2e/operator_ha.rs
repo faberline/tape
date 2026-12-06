@@ -26,7 +26,7 @@ mod watch;
 
 use super::{
     assert_pods_run, assert_replay, assert_version, endpoint, evidence, kubectl, kubectl_json,
-    required_env, try_kubectl, wait_for, wait_healthy, Expected,
+    receipt_evidence, required_env, try_kubectl, wait_for, wait_healthy, Expected,
 };
 use drain::prove_drain_completes;
 use leader::{
@@ -180,9 +180,10 @@ async fn leader_sigterm_hands_off_and_exits_within_drain_delay() {
     // The StatefulSet rolls tape-0 after tape-1 and tape-2 are Ready; wait for it, or the leader delete leaves no quorum (#163).
     wait_for_statefulset_rollout(3);
     let pods = wait_for_ready_tape_replicas(3);
-    evidence(
+    receipt_evidence(
         SUITE,
         "scaled tape to 3 replicas",
+        "topology_1_to_3",
         json!({
             "pods": pods,
             "replicasPerShard": 3,
@@ -301,9 +302,10 @@ async fn leader_sigterm_hands_off_and_exits_within_drain_delay() {
         handoff_elapsed < Duration::from_secs(GRACE_SECS),
         "a survivor must report is_leader within graceSecs ({GRACE_SECS}s); took {handoff_elapsed:?}"
     );
-    evidence(
+    receipt_evidence(
         SUITE,
         "survivor became raft leader",
+        "raft_failover",
         json!({
             "new_leader": new_leader,
             "handoff_secs": handoff_elapsed.as_secs_f64(),
@@ -405,9 +407,10 @@ async fn leader_sigterm_hands_off_and_exits_within_drain_delay() {
     for pod in &all_rejoined {
         assert_replica_replay(pod, TOPIC, &expected_events);
     }
-    evidence(
+    receipt_evidence(
         SUITE,
         "every replica replayed identical events after rejoin",
+        "post_failover_write_committed",
         json!({
             "topic": TOPIC,
             "replicas": all_rejoined,

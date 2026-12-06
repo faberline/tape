@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 
 use super::{
     append, assert_pods_run, assert_replay, assert_version, container, endpoint, evidence, kubectl,
-    kubectl_json, try_kubectl, wait_for, wait_healthy, Expected,
+    kubectl_json, receipt_evidence, try_kubectl, wait_for, wait_healthy, Expected,
 };
 
 const SUITE: &str = "operator_recovery";
@@ -43,9 +43,10 @@ async fn replay_survives_the_serving_pod_replacement() {
 
     let first_uid = wait_for_ready_pod(None, FIRST_POD_TIMEOUT);
     let kept_pvc = pvc_uid();
-    evidence(
+    receipt_evidence(
         SUITE,
         "pod ready",
+        "operator_reconcile_1x1",
         json!({ "pod": POD, "uid": first_uid, "pvc_uid": kept_pvc }),
     );
     assert_identity(&expected, "identity before replacement");
@@ -54,9 +55,10 @@ async fn replay_survives_the_serving_pod_replacement() {
     assert_runtime_version(&http, &base, &expected, "version before replacement").await;
     append(&http, &base, TOPIC, "before-restart").await;
     assert_replay(&http, &base, TOPIC, &["before-restart"]).await;
-    evidence(
+    receipt_evidence(
         SUITE,
         "append and replay",
+        "append_replay_lifecycle",
         json!({ "topic": TOPIC, "ids": ["before-restart"] }),
     );
 
@@ -79,10 +81,107 @@ async fn replay_survives_the_serving_pod_replacement() {
     assert_replay(&http, &base, TOPIC, &["before-restart"]).await;
     append(&http, &base, TOPIC, "after-restart").await;
     assert_replay(&http, &base, TOPIC, &["before-restart", "after-restart"]).await;
-    evidence(
+    receipt_evidence(
         SUITE,
         "ordered replay across replacement",
+        "pod_restart_data_retention",
         json!({ "topic": TOPIC, "ids": ["before-restart", "after-restart"] }),
+    );
+    prove_subscription(&http, &base).await;
+}
+
+/// A subscription pulls the two events, its ack moves the checkpoint to
+/// offset 2, and a second pull returns nothing. The scrape of `/metrics`
+/// then shows the lag gauge. The calls and replies match
+/// `crates/tape/tests/it/http_transport.rs` (the lag test).
+async fn prove_subscription(http: &reqwest::Client, base: &str) {
+    let subscriptions = format!("{base}/topics/{TOPIC}/subscriptions");
+    let created = http
+        .post(&subscriptions)
+        .json(&json!({ "name": "receipt-sub" }))
+        .send()
+        .await
+        .unwrap_or_else(|err| panic!("create subscription: {err}"));
+    assert!(
+        created.status().is_success(),
+        "create subscription: {}",
+        created.status()
+    );
+
+    let pull_url = format!("{subscriptions}/receipt-sub/pull");
+    let first: Value = http
+        .post(&pull_url)
+        .json(&json!({ "limit": 10 }))
+        .send()
+        .await
+        .unwrap_or_else(|err| panic!("pull: {err}"))
+        .json()
+        .await
+        .unwrap_or_else(|err| panic!("pull: {err}"));
+    assert_eq!(first["cursor"], 0, "first pull: {first}");
+    assert_eq!(first["next_offset"], 2, "first pull: {first}");
+    assert_eq!(
+        first["events"].as_array().map(Vec::len),
+        Some(2),
+        "first pull: {first}"
+    );
+
+    let ack: Value = http
+        .post(format!("{subscriptions}/receipt-sub/ack"))
+        .json(&json!({ "offset": 2 }))
+        .send()
+        .await
+        .unwrap_or_else(|err| panic!("ack: {err}"))
+        .json()
+        .await
+        .unwrap_or_else(|err| panic!("ack: {err}"));
+    assert_eq!(ack["offset"], 2, "ack: {ack}");
+
+    let drained: Value = http
+        .post(&pull_url)
+        .json(&json!({ "limit": 10 }))
+        .send()
+        .await
+        .unwrap_or_else(|err| panic!("pull after ack: {err}"))
+        .json()
+        .await
+        .unwrap_or_else(|err| panic!("pull after ack: {err}"));
+    assert_eq!(drained["cursor"], 2, "pull after ack: {drained}");
+    assert_eq!(
+        drained["events"].as_array().map(Vec::len),
+        Some(0),
+        "pull after ack: {drained}"
+    );
+    receipt_evidence(
+        SUITE,
+        "subscription pull ack cursor",
+        "subscription_pull_ack_cursor",
+        json!({ "topic": TOPIC, "acked_offset": 2 }),
+    );
+
+    let metrics = http
+        .get(format!("{base}/metrics"))
+        .send()
+        .await
+        .unwrap_or_else(|err| panic!("GET /metrics: {err}"));
+    assert!(
+        metrics.status().is_success(),
+        "GET /metrics: {}",
+        metrics.status()
+    );
+    let body = metrics
+        .text()
+        .await
+        .unwrap_or_else(|err| panic!("GET /metrics: {err}"));
+    assert!(
+        body.contains("tape_subscription_lag"),
+        "/metrics has no tape_subscription_lag gauge"
+    );
+    receipt_evidence(
+        SUITE,
+        "subscription lag gauge",
+        "subscription_lag_gauge",
+        json!({ "metric": "tape_subscription_lag" }),
     );
 }
 
