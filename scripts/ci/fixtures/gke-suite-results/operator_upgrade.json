@@ -1,0 +1,11 @@
+{
+  "ok": true,
+  "schema": "tape.gke-suite-result/v1",
+  "steps": [
+    {
+      "receipt_field": null,
+      "step": "rolling upgrade keeps the events"
+    }
+  ],
+  "suite": "operator_upgrade"
+}
