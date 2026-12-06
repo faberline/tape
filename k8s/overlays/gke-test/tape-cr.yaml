@@ -20,10 +20,12 @@ spec:
   # startup. The recovery suite tests PVC-retained replay, not auth.
   auth: disabled
   # The defaults (1 CPU, 4Gi) do not fit next to the node's system pods on
-  # an n4-standard-2.
+  # an n4-standard-2. The old 0.5 GiB limit was too small: the candidate
+  # server was OOMKilled during the rolling upgrade (tape#289). Each server
+  # pod has its own node (dedicated node affinity), so 1Gi adds no node.
   resources:
     cpu: 250m
-    memory: 512Mi
+    memory: 1Gi
   # N4 nodes attach only Hyperdisk, not the cluster default standard-rwo
   # (PD). Without this the PVC data-tape-0 has no storageClassName, and the
   # autoscaler cannot place tape-0 on the tape-server pool.
