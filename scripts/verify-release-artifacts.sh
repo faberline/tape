@@ -223,14 +223,13 @@ validate_gke_receipt() {
   arm64="$(jq -er '.image.arm64_digest' "$manifest")"
   jq -e --arg version "${TAG#tape@}" --arg manifest_sha "$(sha256_file "$manifest")" --arg commit "$COMMIT" --arg run "$CANDIDATE_RUN_ID" --arg attempt "$CANDIDATE_ATTEMPT" --arg root "$root" --arg amd64 "$amd64" --arg arm64 "$arm64" '
     (keys | sort) == ["candidate","complete","evidence","gke","redaction","result","schema"] and
-    .schema == "tape.gke-release-receipt/v1" and .complete == true and .result == "passed" and
+    .schema == "tape.gke-release-receipt/v2" and .complete == true and .result == "passed" and
     (.candidate | (keys | sort) == ["amd64_digest","arm64_digest","commit","manifest_sha256","repository","root_digest","run_attempt","run_id","version","workflow_ref"]) and
     .candidate.repository == "faberline/tape" and .candidate.version == $version and .candidate.commit == $commit and
     .candidate.workflow_ref == "faberline/tape/.github/workflows/tape-release-candidate.yml@refs/heads/main" and
     .candidate.run_id == $run and .candidate.run_attempt == $attempt and .candidate.manifest_sha256 == $manifest_sha and
     .candidate.root_digest == $root and .candidate.amd64_digest == $amd64 and .candidate.arm64_digest == $arm64 and
-    (.gke | (keys | sort) == ["cleanup","functional","image","image_provenance","run_id"]) and
-    (.gke.run_id | type == "string" and test("^[a-z0-9][a-z0-9-]{0,17}$")) and
+    (.gke | (keys | sort) == ["functional","image","image_provenance"]) and
     .gke.image == ("ghcr.io/faberline/tape@" + $root) and .gke.image_provenance == "prebuilt" and
     .gke.functional == {
       operator_reconcile_1x1:"passed",append_replay_lifecycle:"passed",subscription_pull_ack_cursor:"passed",
@@ -239,8 +238,7 @@ validate_gke_receipt() {
       seed_cleared_rolling_restart_retention:"passed",post_failover_write_committed:"passed",
       topology_1_to_3:"passed",raft_failover:"passed"
     } and
-    .gke.cleanup == {schema:"axiom.gcp.operator.cleanup.v1",status:"clean",preserved:{artifact_registry:true,preexisting_apis:true}} and
-    (.evidence | (keys | sort) == ["acceptance_sha256","cleanup_sha256","images_sha256","run_sha256"] and
+    (.evidence | (keys | sort) == ["operator_ha_sha256","operator_recovery_sha256","operator_restore_sha256","operator_upgrade_sha256"] and
       all(.[]; type == "string" and test("^[0-9a-f]{64}$"))) and
     .redaction == {kubeconfig_retained:false,token_retained:false,secret_retained:false,cluster_identity_retained:false,command_output_retained:false}
   ' "$receipt" >/dev/null || fail "GKE receipt contract changed"

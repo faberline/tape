@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import copy
 import hashlib
 import io
 import json
@@ -21,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 CANDIDATE_PATH = ROOT / ".github/workflows/tape-release-candidate.yml"
 PROMOTION_PATH = ROOT / ".github/workflows/tape-release.yml"
 GKE_MAKER = ROOT / "scripts/make-gke-release-receipt.py"
-GKE_HARNESS = ROOT / "acceptance/gcp/scripts/verify-tape.sh"
+SUITE_FIXTURES = ROOT / "scripts/ci/fixtures/gke-suite-results"
 CANDIDATE_VERIFIER = ROOT / "scripts/verify-release-candidate.sh"
 ARTIFACT_VERIFIER = ROOT / "scripts/verify-release-artifacts.sh"
 RECOVERY_SUITE = ROOT / "crates/tape/tests/it/e2e/operator_recovery.rs"
@@ -400,7 +399,6 @@ def parse_needs(job: str) -> tuple[str, ...]:
 def check_contract(candidate: str, promotion: str) -> None:
     supporting = {
         "GKE receipt maker": GKE_MAKER.read_text(),
-        "GKE harness": GKE_HARNESS.read_text(),
         "candidate verifier": CANDIDATE_VERIFIER.read_text(),
         "artifact verifier": ARTIFACT_VERIFIER.read_text(),
         "GKE recovery suite": RECOVERY_SUITE.read_text(),
@@ -537,11 +535,10 @@ def check_contract(candidate: str, promotion: str) -> None:
     )
     if "LUMEN_" in all_text or "0.4.28" in all_text or "0.4.29" in all_text:
         fail("Tape release contract contains stale Lumen release semantics")
-    if "tape.gke-release-receipt/v1" not in supporting["GKE receipt maker"] or "tape.gke-release-receipt/v1" not in supporting["artifact verifier"]:
+    if "tape.gke-release-receipt/v2" not in supporting["GKE receipt maker"] or "tape.gke-release-receipt/v2" not in supporting["artifact verifier"]:
         fail("GKE receipt schema is inconsistent")
     if '"tape-release-gates": "success"' not in supporting["GKE receipt maker"]:
         fail("GKE receipt maker does not require Tape gates")
-    assert_tape_gke_failover(supporting["GKE harness"], supporting["GKE receipt maker"])
     if '"tape-release-gates":"success"' not in supporting["candidate verifier"] or '"tape-release-gates":"success"' not in supporting["artifact verifier"]:
         fail("candidate verifiers do not require Tape gates")
     assert_suite_candidate_identity(supporting["GKE recovery suite"], supporting["image suite"])
@@ -570,44 +567,6 @@ def check_contract(candidate: str, promotion: str) -> None:
     assert_reviewed_promotion_bytes(promotion)
 
 
-def assert_tape_gke_failover(harness: str, maker: str) -> None:
-    required_harness = (
-        'local exclude="${1:-}"',
-        'if [[ "$ordinal" == "$exclude" ]]; then',
-        'wait_for_replacement_pod_uid() {',
-        'if [[ -n "$replacement_uid" && "$replacement_uid" != "$previous_uid" && "$ready" == "True" ]]; then',
-        'initial_term="$(jq -e \'.term\' "$EVIDENCE_DIR/kubernetes/tape-raftz-initial.json")"',
-        'initial_pod_uid="$(pod_uid "$initial_leader")"',
-        'kubectl -n tape delete "pod/tape-${initial_leader}" --wait=false',
-        'start_pod_forwards "$initial_leader"',
-        'survivor_leader="$(wait_for_leader "$initial_leader")"',
-        'survivor_term="$(jq -e \'.term\'',
-        'if (( survivor_term <= initial_term )); then',
-        'replacement_pod_uid="$(wait_for_replacement_pod_uid "$initial_leader" "$initial_pod_uid")"',
-        '--arg leader_pod_uid_before "$initial_pod_uid"',
-        '--arg leader_pod_uid_after "$replacement_pod_uid"',
-    )
-    positions: list[int] = []
-    for required in required_harness:
-        position = harness.find(required)
-        if position < 0:
-            fail(f"Tape GKE failover harness lacks {required}")
-        positions.append(position)
-    if positions != sorted(positions):
-        fail("Tape GKE failover harness observes replacement before survivor proof")
-    if harness.count('if [[ "$ordinal" == "$exclude" ]]; then') != 2:
-        fail("Tape GKE failover harness does not exclude the deleted ordinal from both port-forward loops")
-    for required in (
-        '"leader_pod_uid_before",',
-        '"leader_pod_uid_after",',
-        'or not isinstance(failover.get("leader_pod_uid_before"), str)',
-        'or not isinstance(failover.get("leader_pod_uid_after"), str)',
-        'or failover.get("leader_pod_uid_before") == failover.get("leader_pod_uid_after")',
-    ):
-        if required not in maker:
-            fail(f"Tape GKE receipt maker lacks strict Pod UID proof: {required}")
-
-
 def replace_once(text: str, old: str, new: str, label: str) -> str:
     if text.count(old) != 1:
         fail(f"self-test fixture for {label} is not unique")
@@ -617,14 +576,6 @@ def replace_once(text: str, old: str, new: str, label: str) -> str:
 def expect_static_failure(name: str, candidate: str, promotion: str) -> None:
     try:
         check_contract(candidate, promotion)
-    except ContractError:
-        return
-    fail(f"negative control passed: {name}")
-
-
-def expect_failover_failure(name: str, harness: str, maker: str) -> None:
-    try:
-        assert_tape_gke_failover(harness, maker)
     except ContractError:
         return
     fail(f"negative control passed: {name}")
@@ -692,33 +643,20 @@ def fixture_command(root: Path, *, commit: str, attempt: str, receipt: Path, sid
     ]
 
 
-def maker_command(
-    root: Path,
-    acceptance: Path,
-    cleanup: Path,
-    output: Path,
-    *,
-    run: Path | None = None,
-) -> list[str]:
+def maker_command(root: Path, suite_results: Path, output: Path) -> list[str]:
     return [
         sys.executable,
         str(GKE_MAKER),
         "--candidate-manifest",
         str(root / "candidate/final-candidate-manifest.json"),
-        "--run",
-        str(run or root / "evidence/run.json"),
-        "--images",
-        str(root / "evidence/images.json"),
-        "--acceptance",
-        str(acceptance),
-        "--cleanup",
-        str(cleanup),
+        "--suite-results",
+        str(suite_results),
         "--output",
         str(output),
     ]
 
 
-def build_fixture(root: Path) -> tuple[str, dict[str, object], dict[str, object]]:
+def build_fixture(root: Path) -> str:
     candidate = root / "candidate"
     release = root / "release"
     evidence = root / "evidence"
@@ -775,67 +713,13 @@ def build_fixture(root: Path) -> tuple[str, dict[str, object], dict[str, object]
     manifest_path = candidate / "final-candidate-manifest.json"
     write_json(manifest_path, manifest)
     write_sidecar(manifest_path)
-    run = {
-        "schema": "axiom.gcp.operator.run.v1",
-        "project_id": "axiom-502607",
-        "region": "asia-east1",
-        "gke_zone": "asia-east1-a",
-        "run_id": "t0500fixture",
-        "git_sha": commit[:12],
-        "git_dirty": False,
-        "image_provenance": "prebuilt",
-    }
-    write_json(evidence / "run.json", run)
-    write_json(evidence / "images.json", {"tape": f"ghcr.io/faberline/tape@{root_digest}"})
-    tape = {
-        "schema": "axiom.gcp.tape.acceptance.v1",
-        "operator_reconcile_1x1": "passed",
-        "append_replay_lifecycle": "passed",
-        "subscription_pull_ack_cursor": "passed",
-        "subscription_lag_gauge": "passed",
-        "pod_restart_data_retention": "passed",
-        "gcs_backup": "passed",
-        "gcs_object": "gs://redacted/object.json",
-        "gcs_object_bytes": 128,
-        "cold_restore_from_backup": "passed",
-        "bootstrap_seed_uri_restart": "passed",
-        "seed_cleared_rolling_restart_retention": "passed",
-        "topology_1_to_3": {"from": 1, "to": 3, "ready_pods": 3},
-        "raft_failover": {
-            "leader_before": "0",
-            "leader_after": "1",
-            "leader_pod_uid_before": "leader-pod-uid",
-            "leader_pod_uid_after": "replacement-pod-uid",
-            "distinct": True,
-            "term_before": 1,
-            "term_after": 2,
-            "leader_pod_replaced": "passed",
-        },
-        "post_failover_write_committed": "passed",
-    }
-    acceptance = {
-        "schema": "axiom.gcp.operator.acceptance.v1",
-        "project_id": run["project_id"],
-        "region": run["region"],
-        "run_id": run["run_id"],
-        "backup_bucket": "redacted",
-        "acceptance": {"tape": tape},
-    }
-    cleanup = {
-        "schema": "axiom.gcp.operator.cleanup.v1",
-        "project_id": run["project_id"],
-        "region": run["region"],
-        "gke_zone": run["gke_zone"],
-        "run_id": run["run_id"],
-        "verified_at": "2026-01-01T00:00:00Z",
-        "status": "clean",
-        "preserved": {"artifact_registry": True, "preexisting_apis": True},
-    }
-    write_json(evidence / "acceptance.json", acceptance)
-    write_json(evidence / "cleanup.json", cleanup)
+    suite_results = evidence / "suite-results"
+    suite_results.mkdir()
+    for source in sorted(SUITE_FIXTURES.glob("*.json")):
+        shutil.copy2(source, suite_results / source.name)
     receipt = root / "tape-gke-receipt.json"
     run_checked(
-        maker_command(root, evidence / "acceptance.json", evidence / "cleanup.json", receipt),
+        maker_command(root, suite_results, receipt),
         "GKE receipt fixture",
         success=True,
     )
@@ -848,7 +732,7 @@ def build_fixture(root: Path) -> tuple[str, dict[str, object], dict[str, object]
         receipt.with_name(receipt.name + ".sha256"),
     ]:
         shutil.copy2(source, release / source.name)
-    return commit, acceptance, cleanup
+    return commit
 
 
 def self_test() -> None:
@@ -1016,43 +900,6 @@ def self_test() -> None:
     for name, (candidate_mutation, promotion_mutation) in static_mutations.items():
         expect_static_failure(name, candidate_mutation, promotion_mutation)
 
-    harness = GKE_HARNESS.read_text()
-    maker = GKE_MAKER.read_text()
-    assert_tape_gke_failover(harness, maker)
-    failover_mutations = {
-        "failover-delete-waits-for-replacement": replace_once(
-            harness,
-            'kubectl -n tape delete "pod/tape-${initial_leader}" --wait=false',
-            'kubectl -n tape delete "pod/tape-${initial_leader}" --wait=true',
-            "failover-delete-waits-for-replacement",
-        ),
-        "failover-forwarding-includes-deleted-ordinal": replace_once(
-            harness,
-            'start_pod_forwards "$initial_leader"',
-            "start_pod_forwards",
-            "failover-forwarding-includes-deleted-ordinal",
-        ),
-        "failover-skips-only-one-port-forward-loop": harness.replace(
-            'if [[ "$ordinal" == "$exclude" ]]; then',
-            'if false; then',
-            1,
-        ),
-        "failover-survivor-does-not-exclude-original": replace_once(
-            harness,
-            'survivor_leader="$(wait_for_leader "$initial_leader")"',
-            'survivor_leader="$(wait_for_leader)"',
-            "failover-survivor-does-not-exclude-original",
-        ),
-        "failover-omits-replacement-uid-readiness-check": replace_once(
-            harness,
-            'if [[ -n "$replacement_uid" && "$replacement_uid" != "$previous_uid" && "$ready" == "True" ]]; then',
-            'if false; then',
-            "failover-omits-replacement-uid-readiness-check",
-        ),
-    }
-    for name, mutation in failover_mutations.items():
-        expect_failover_failure(name, mutation, maker)
-
     cargo = CARGO_TOML.read_text()
     bench = BENCH_CARGO_TOML.read_text()
     dockerfile = DOCKERFILE.read_text()
@@ -1169,7 +1016,7 @@ def self_test() -> None:
 
     with tempfile.TemporaryDirectory(prefix="tape-release-contract-") as tmp:
         fixture = Path(tmp)
-        commit, acceptance, cleanup = build_fixture(fixture)
+        commit = build_fixture(fixture)
         receipt = fixture / "tape-gke-receipt.json"
         receipt_sidecar = fixture / "tape-gke-receipt.json.sha256"
         run_checked(
@@ -1205,81 +1052,49 @@ def self_test() -> None:
             "receipt-sidecar-mismatch",
             success=False,
         )
-        incomplete = copy.deepcopy(acceptance)
-        del incomplete["acceptance"]["tape"]["post_failover_write_committed"]
-        incomplete_path = fixture / "evidence/incomplete-acceptance.json"
-        write_json(incomplete_path, incomplete)
+        missing_suite = fixture / "evidence/missing-suite-results"
+        shutil.copytree(fixture / "evidence/suite-results", missing_suite)
+        (missing_suite / "operator_ha.json").unlink()
         run_checked(
-            maker_command(fixture, incomplete_path, fixture / "evidence/cleanup.json", fixture / "incomplete-receipt.json"),
-            "incomplete-gke-functional-result",
+            maker_command(fixture, missing_suite, fixture / "missing-suite-receipt.json"),
+            "missing-gke-suite-result",
             success=False,
         )
-        same_leader = copy.deepcopy(acceptance)
-        same_leader["acceptance"]["tape"]["raft_failover"]["leader_after"] = "0"
-        same_leader_path = fixture / "evidence/same-leader-acceptance.json"
-        write_json(same_leader_path, same_leader)
+        failed_suite = fixture / "evidence/failed-suite-results"
+        shutil.copytree(fixture / "evidence/suite-results", failed_suite)
+        restore = json.loads((failed_suite / "operator_restore.json").read_text())
+        restore["ok"] = False
+        write_json(failed_suite / "operator_restore.json", restore)
         run_checked(
-            maker_command(fixture, same_leader_path, fixture / "evidence/cleanup.json", fixture / "same-leader-receipt.json"),
-            "same-failover-leader",
+            maker_command(fixture, failed_suite, fixture / "failed-receipt.json"),
+            "failed-gke-suite-result",
             success=False,
         )
-        same_uid = copy.deepcopy(acceptance)
-        same_uid["acceptance"]["tape"]["raft_failover"]["leader_pod_uid_after"] = "leader-pod-uid"
-        same_uid_path = fixture / "evidence/same-uid-acceptance.json"
-        write_json(same_uid_path, same_uid)
+        missing_field_suite = fixture / "evidence/missing-field-suite-results"
+        shutil.copytree(fixture / "evidence/suite-results", missing_field_suite)
+        ha = json.loads((missing_field_suite / "operator_ha.json").read_text())
+        ha["steps"] = [step for step in ha["steps"] if step.get("receipt_field") != "raft_failover"]
+        write_json(missing_field_suite / "operator_ha.json", ha)
         run_checked(
-            maker_command(fixture, same_uid_path, fixture / "evidence/cleanup.json", fixture / "same-uid-receipt.json"),
-            "same-failover-pod-uid",
+            maker_command(fixture, missing_field_suite, fixture / "missing-field-receipt.json"),
+            "missing-gke-receipt-field",
             success=False,
         )
-        missing_uid = copy.deepcopy(acceptance)
-        del missing_uid["acceptance"]["tape"]["raft_failover"]["leader_pod_uid_after"]
-        missing_uid_path = fixture / "evidence/missing-uid-acceptance.json"
-        write_json(missing_uid_path, missing_uid)
+        duplicated_field_suite = fixture / "evidence/duplicated-field-suite-results"
+        shutil.copytree(fixture / "evidence/suite-results", duplicated_field_suite)
+        recovery = json.loads((duplicated_field_suite / "operator_recovery.json").read_text())
+        recovery["steps"].append({"step": "duplicate", "receipt_field": "gcs_backup"})
+        write_json(duplicated_field_suite / "operator_recovery.json", recovery)
         run_checked(
-            maker_command(fixture, missing_uid_path, fixture / "evidence/cleanup.json", fixture / "missing-uid-receipt.json"),
-            "missing-failover-pod-uid",
-            success=False,
-        )
-        non_increasing_term = copy.deepcopy(acceptance)
-        non_increasing_term["acceptance"]["tape"]["raft_failover"]["term_after"] = 1
-        non_increasing_term_path = fixture / "evidence/non-increasing-term-acceptance.json"
-        write_json(non_increasing_term_path, non_increasing_term)
-        run_checked(
-            maker_command(fixture, non_increasing_term_path, fixture / "evidence/cleanup.json", fixture / "non-increasing-term-receipt.json"),
-            "non-increasing-failover-term",
-            success=False,
-        )
-        dirty = copy.deepcopy(cleanup)
-        dirty["status"] = "dirty"
-        dirty_path = fixture / "evidence/dirty-cleanup.json"
-        write_json(dirty_path, dirty)
-        run_checked(
-            maker_command(fixture, fixture / "evidence/acceptance.json", dirty_path, fixture / "dirty-receipt.json"),
-            "cleanup-not-clean",
-            success=False,
-        )
-        missing_location = json.loads((fixture / "evidence/run.json").read_text())
-        for field in ("project_id", "region", "gke_zone"):
-            missing_location.pop(field)
-        missing_location_path = fixture / "evidence/missing-location-run.json"
-        write_json(missing_location_path, missing_location)
-        run_checked(
-            maker_command(
-                fixture,
-                fixture / "evidence/acceptance.json",
-                fixture / "evidence/cleanup.json",
-                fixture / "missing-location-receipt.json",
-                run=missing_location_path,
-            ),
-            "missing-gke-location-identity",
+            maker_command(fixture, duplicated_field_suite, fixture / "duplicated-field-receipt.json"),
+            "duplicated-gke-receipt-field",
             success=False,
         )
 
     for path, before in original_hashes.items():
         if sha256(path) != before:
             fail(f"self-test did not restore {path.relative_to(ROOT)} byte for byte")
-    print("release contract self-test passed: positive fixture plus 45 negative mutations")
+    print("release contract self-test passed: positive fixture plus 37 negative mutations")
 
 
 def main() -> None:
