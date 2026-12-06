@@ -53,6 +53,40 @@ pub(crate) fn evidence(suite: &str, step: &str, detail: Value) {
     println!("E2E_EVIDENCE {line}");
 }
 
+/// The 12 fields of the GKE release receipt. Each field names one step of a
+/// suite that proves it; the receipt is built from the `receipt_field` key of
+/// the `E2E_EVIDENCE` lines.
+pub(crate) const RECEIPT_FIELDS: [&str; 12] = [
+    "operator_reconcile_1x1",
+    "append_replay_lifecycle",
+    "subscription_pull_ack_cursor",
+    "subscription_lag_gauge",
+    "pod_restart_data_retention",
+    "gcs_backup",
+    "cold_restore_from_backup",
+    "bootstrap_seed_uri_restart",
+    "seed_cleared_rolling_restart_retention",
+    "topology_1_to_3",
+    "raft_failover",
+    "post_failover_write_committed",
+];
+
+/// [`evidence`] for one receipt field: the line also carries
+/// `"receipt_field": field`. Panics when `field` is not one of
+/// [`RECEIPT_FIELDS`], so a typo fails the run instead of a receipt.
+pub(crate) fn receipt_evidence(suite: &str, step: &str, field: &str, detail: Value) {
+    assert!(
+        RECEIPT_FIELDS.contains(&field),
+        "receipt_evidence: {field} is not a receipt field"
+    );
+    let mut detail = match detail {
+        Value::Object(detail) => detail,
+        other => panic!("receipt_evidence {field}: detail must be an object, got {other}"),
+    };
+    detail.insert("receipt_field".to_owned(), json!(field));
+    evidence(suite, step, Value::Object(detail));
+}
+
 /// Runs `kubectl -n $NAMESPACE <args>` and returns its stdout, or its stderr
 /// as the error.
 pub(crate) fn try_kubectl(args: &[&str]) -> Result<String, String> {
@@ -480,5 +514,66 @@ mod tests {
         let http = reqwest::Client::new();
         let got = replay_all_ids(&http, &base, "empty").await;
         assert_eq!(got, Vec::<String>::new());
+    }
+}
+
+/// The offline proof of the release receipt's 12 fields (tape#293). Each
+/// field is printed by one step of a suite as `"receipt_field":"<field>"`.
+/// These tests read the suite sources; no cluster runs.
+#[cfg(test)]
+mod receipt_fields {
+    use super::{receipt_evidence, RECEIPT_FIELDS};
+    use serde_json::json;
+
+    /// The source of the three suites that hold the receipt steps.
+    fn suite_sources() -> String {
+        [
+            include_str!("e2e/operator_recovery.rs"),
+            include_str!("e2e/operator_ha.rs"),
+            include_str!("e2e/operator_restore.rs"),
+        ]
+        .join("\n")
+    }
+
+    #[test]
+    fn receipt_has_twelve_distinct_fields() {
+        assert_eq!(RECEIPT_FIELDS.len(), 12);
+        let mut names = RECEIPT_FIELDS.to_vec();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), 12, "duplicate receipt field in RECEIPT_FIELDS");
+    }
+
+    #[test]
+    fn every_receipt_field_is_proved_exactly_once() {
+        let sources = suite_sources();
+        for name in RECEIPT_FIELDS {
+            let quoted = format!("\"{name}\"");
+            let count = sources.matches(&quoted).count();
+            assert_eq!(
+                count, 1,
+                "receipt field {name} must appear exactly once in the suite sources, found {count}"
+            );
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "not_a_field")]
+    fn receipt_evidence_refuses_an_unknown_field() {
+        receipt_evidence("s", "x", "not_a_field", json!({}));
+    }
+
+    #[test]
+    fn no_receipt_evidence_names_a_bucket() {
+        let sources = suite_sources();
+        for call in sources.split("receipt_evidence(").skip(1) {
+            let body = call.split(");").next().unwrap_or_default();
+            for banned in ["bucket", "\"seed\"", "gs://"] {
+                assert!(
+                    !body.contains(banned),
+                    "a receipt_evidence call names a bucket or seed ({banned}): {body}"
+                );
+            }
+        }
     }
 }

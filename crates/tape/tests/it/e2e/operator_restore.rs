@@ -11,8 +11,8 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use super::{
-    append, assert_replay, endpoint, evidence, kubectl, kubectl_json, required_env, try_kubectl,
-    wait_for, wait_healthy,
+    append, assert_replay, endpoint, evidence, kubectl, kubectl_json, receipt_evidence,
+    required_env, try_kubectl, wait_for, wait_healthy,
 };
 
 const SUITE: &str = "operator_restore";
@@ -111,7 +111,13 @@ async fn backup_destroy_restore_brings_every_offset_back() {
     let log = kubectl(&["logs", &format!("job/{BACKUP_JOB}")]);
     let key = backup_object_key(&log).unwrap_or_else(|e| panic!("{e}: {log}"));
     let seed = seed_uri(&bucket, &key);
-    evidence(SUITE, "backup done", json!({ "key": key, "seed": seed }));
+    // The receipt holds no bucket name, object key or seed URI.
+    receipt_evidence(
+        SUITE,
+        "backup done",
+        "gcs_backup",
+        json!({ "backup_job": BACKUP_JOB }),
+    );
 
     // f. Save the CR and the PVCs as they are now.
     let saved = kubectl_json(&["get", "tape", TAPE]);
@@ -214,10 +220,11 @@ async fn backup_destroy_restore_brings_every_offset_back() {
 
     // j. Every offset 0..N is back, in order.
     assert_replay(&http, &base, TOPIC, &want).await;
-    evidence(
+    receipt_evidence(
         SUITE,
         "restored",
-        json!({ "count": COUNT, "seed": seed, "pods": restored_pods, "service_account": RESTORE_SA }),
+        "cold_restore_from_backup",
+        json!({ "count": COUNT, "pods": restored_pods, "service_account": RESTORE_SA }),
     );
 
     // k. The restored group still accepts writes.
@@ -229,6 +236,44 @@ async fn backup_destroy_restore_brings_every_offset_back() {
         SUITE,
         "writes after restore",
         json!({ "topic": TOPIC, "ids": ["r-after"] }),
+    );
+
+    // l. Restart one restored pod with the seed still set. The volume is not
+    // empty, so the seed is skipped and every event replays.
+    kubectl(&[
+        "delete",
+        "pod",
+        restored_pods[0].as_str(),
+        "--grace-period=1",
+        "--wait=true",
+    ]);
+    wait_ready_pods(3, SERVER_TIMEOUT);
+    wait_healthy(&http, &base, SERVER_TIMEOUT).await;
+    assert_replay(&http, &base, TOPIC, &after).await;
+    receipt_evidence(
+        SUITE,
+        "restart with the seed uri still set",
+        "bootstrap_seed_uri_restart",
+        json!({ "topic": TOPIC, "count": after.len() }),
+    );
+
+    // m. Clear the seed, then roll every pod. All offsets must still replay.
+    kubectl(&[
+        "patch",
+        "tape",
+        TAPE,
+        "--type=json",
+        "-p",
+        r#"[{"op":"remove","path":"/spec/bootstrapSeedUri"}]"#,
+    ]);
+    wait_ready_pods(3, RESTORE_TIMEOUT);
+    wait_healthy(&http, &base, RESTORE_TIMEOUT).await;
+    assert_replay(&http, &base, TOPIC, &after).await;
+    receipt_evidence(
+        SUITE,
+        "seed cleared, rolling restart keeps the events",
+        "seed_cleared_rolling_restart_retention",
+        json!({ "topic": TOPIC, "count": after.len() }),
     );
 }
 
