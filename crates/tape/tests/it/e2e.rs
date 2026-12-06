@@ -525,12 +525,18 @@ mod receipt_fields {
     use super::{receipt_evidence, RECEIPT_FIELDS};
     use serde_json::json;
 
-    /// The source of the three suites that hold the receipt steps.
+    /// The sources of the four suites and of the submodules of `operator_ha`,
+    /// the files that may hold a receipt step.
     fn suite_sources() -> String {
         [
             include_str!("e2e/operator_recovery.rs"),
             include_str!("e2e/operator_ha.rs"),
+            include_str!("e2e/operator_ha/drain.rs"),
+            include_str!("e2e/operator_ha/leader.rs"),
+            include_str!("e2e/operator_ha/raft.rs"),
+            include_str!("e2e/operator_ha/watch.rs"),
             include_str!("e2e/operator_restore.rs"),
+            include_str!("e2e/operator_upgrade.rs"),
         ]
         .join("\n")
     }
