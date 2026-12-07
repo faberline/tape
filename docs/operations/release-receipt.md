@@ -1,57 +1,62 @@
 # Release receipt
 
-The receipt `tape-gke-receipt.json` (schema `tape.gke-release-receipt/v1`) and its sidecar `tape-gke-receipt.json.sha256` prove that one `tape-release-candidate` run passed the GKE acceptance on the exact candidate image. `tape-release.yml` refuses a release without both files. Making the receipt costs nothing. The paid part is the GKE run that produces its evidence. That run needs the owner's approval, with a cap in TWD, before anyone starts it.
+The receipt `tape-gke-receipt.json` (schema `tape.gke-release-receipt/v2`) and its sidecar `tape-gke-receipt.json.sha256` prove that one `tape-release-candidate` run passed all four GKE suites on the exact candidate image. The candidate run makes both files itself, in its job `result`, and uploads them in the artifact `tape-release-candidate-<run id>-<run attempt>`. `tape-release.yml` refuses a release without both files. No person makes the receipt by hand. Making the receipt costs nothing: the job `result` reads the evidence artifacts of the four suites and starts no GKE node. The paid part is the GKE run that produces that evidence. That run needs the owner's approval, with a cap in TWD, before anyone starts it.
 
-## Which command makes the receipt
+## The 12 receipt fields
 
-Run this command. The option names come from `python3 scripts/make-gke-release-receipt.py --help`:
+The receipt holds 12 fields. Each field comes from one step of one GKE suite. The Rust test prints an E2E_EVIDENCE line with the field, `scripts/make-gke-suite-result.py` collects the lines of one suite into a result file, and `scripts/make-gke-release-receipt.py` builds the receipt from the four result files. The list is `RECEIPT_FIELDS` in `crates/tape/tests/it/e2e.rs`.
 
-```bash
-python3 scripts/make-gke-release-receipt.py \
-  --candidate-manifest candidate/final-candidate-manifest.json \
-  --run evidence/run.json \
-  --images evidence/images.json \
-  --acceptance evidence/acceptance.json \
-  --cleanup evidence/cleanup.json \
-  --output gke-receipt/tape-gke-receipt.json
-```
+| Field | Suite | Test | What it proves |
+|---|---|---|---|
+| `operator_reconcile_1x1` | `operator_recovery` | `replay_survives_the_serving_pod_replacement` | The operator reconciles a 1-replica Tape to a ready pod. |
+| `append_replay_lifecycle` | `operator_recovery` | `replay_survives_the_serving_pod_replacement` | An appended event is replayed. |
+| `pod_restart_data_retention` | `operator_recovery` | `replay_survives_the_serving_pod_replacement` | Ordered replay survives replacing the serving pod with its PVC kept. |
+| `subscription_pull_ack_cursor` | `operator_recovery` | `replay_survives_the_serving_pod_replacement` | Pull and ack move the subscription cursor (helper `prove_subscription`, called by that test). |
+| `subscription_lag_gauge` | `operator_recovery` | `replay_survives_the_serving_pod_replacement` | The `tape_subscription_lag` gauge follows the cursor (helper `prove_subscription`). |
+| `gcs_backup` | `operator_restore` | `backup_destroy_restore_brings_every_offset_back` | A backup reaches the bucket. |
+| `cold_restore_from_backup` | `operator_restore` | `backup_destroy_restore_brings_every_offset_back` | A new group restored from the backup serves every offset. |
+| `bootstrap_seed_uri_restart` | `operator_restore` | `backup_destroy_restore_brings_every_offset_back` | A restart with the seed URI still set keeps the events. |
+| `seed_cleared_rolling_restart_retention` | `operator_restore` | `backup_destroy_restore_brings_every_offset_back` | After the seed is cleared, a rolling restart keeps the events. |
+| `topology_1_to_3` | `operator_ha` | `leader_sigterm_hands_off_and_exits_within_drain_delay` | The group scales from 1 to 3 replicas. |
+| `raft_failover` | `operator_ha` | `leader_sigterm_hands_off_and_exits_within_drain_delay` | A survivor becomes leader after the leader stops. |
+| `post_failover_write_committed` | `operator_ha` | `leader_sigterm_hands_off_and_exits_within_drain_delay` | Every replica replays the same events after the rejoin. |
 
-The script writes two files. The first is the `--output` file. The second is the sidecar `<output>.sha256`, next to it. The sidecar has one line: `<lowercase sha256 hex>  tape-gke-receipt.json`, with two spaces and a final newline.
+The suite `operator_upgrade` (test `rolling_image_upgrade_loses_no_data`) has no receipt field, but its result file must say `ok`: the receipt is refused when any of the four suites failed or is missing.
 
-On any mismatch the script exits with `GKE receipt refused: <reason>` and writes nothing.
+## The steps of a release
 
-## The five inputs
+1. Free checks first: `ci` and `release-free-gates` are green on the newest `main` commit. Name the commit `<sha>`. The runs are on the workflows page: `https://github.com/faberline/tape/actions/workflows/release-free-gates.yml`.
+2. Candidate run (paid; the owner approves it first with a cap in TWD):
 
-| Option | File | Schema | What the script checks | Made by |
-|---|---|---|---|---|
-| `--candidate-manifest` | `final-candidate-manifest.json` | `cclab.tape.candidate-manifest.v1` | Repository `faberline/tape`, tag `tape@<version>`, source ref `refs/heads/main`, workflow `tape-release-candidate.yml`, every job `success`, three distinct image digests. | The job `final candidate receipt` of `tape-release-candidate.yml`. It uploads the file in the artifact `tape-release-candidate-<run id>-<run attempt>`, with `final-candidate-manifest.json.sha256`. |
-| `--run` | `run.json` | `axiom.gcp.operator.run.v1` | Project, region and zone. `git_sha` equals the first 12 characters of the candidate commit. `git_dirty` is false. `image_provenance` is `prebuilt`. | `python3 scripts/make-gke-run-evidence.py`, see "Make run.json, images.json and cleanup.json". |
-| `--images` | `images.json` | none | Must equal `{"tape": "ghcr.io/faberline/tape@<candidate root digest>"}`. | `python3 scripts/make-gke-run-evidence.py`, see "Make run.json, images.json and cleanup.json". |
-| `--acceptance` | `acceptance.json` | `axiom.gcp.operator.acceptance.v1` | Every field of the Tape result is `passed`. Topology is 1 to 3 nodes. A failover makes a new leader with a higher term. | `bash acceptance/gcp/scripts/verify-tape.sh` in this repository, into `$EVIDENCE_DIR/acceptance.json`. |
-| `--cleanup` | `cleanup.json` | `axiom.gcp.operator.cleanup.v1` | `status` is `clean`. The run ID, project, region and zone match the run. `preserved` equals `{"artifact_registry": true, "preexisting_apis": true}`. | `python3 scripts/make-gke-run-evidence.py`, see "Make run.json, images.json and cleanup.json". |
+   ```bash
+   gh workflow run tape-release-candidate.yml -f version=<version> -f commit=<sha>
+   ```
 
-`scripts/make-gke-run-evidence.py` in this repository makes `run.json`, `images.json` and `cleanup.json`. It reads no cloud service: the person who runs it states the zone and the cleanup result.
+   It runs the free gates, the builds, the image, the four GKE suites (`operator_recovery`, `operator_ha`, `operator_restore`, `operator_upgrade`) and the job `result`, which makes the receipt. A failed run is not rerun without a new approval. Record the run URL, the run id and the run attempt.
+3. The annotated tag `tape@<version>` on the candidate commit. The owner makes it, after the candidate run is green and before the dispatch. No routine makes a tag.
 
-## Make run.json, images.json and cleanup.json
+   ```bash
+   git tag -a "tape@<version>" <sha> -m "tape@<version>"
+   git push origin "tape@<version>"
+   ```
 
-Run this command in the folder that holds the candidate manifest and the acceptance evidence:
+   The tag ruleset makes it immutable: it cannot be moved or deleted, so check `<sha>` and `<version>` before the push. `tape-release.yml` refuses a dispatch that is not on this exact tag.
+4. Get the receipt from the candidate artifact:
 
-```bash
-python3 scripts/make-gke-run-evidence.py \
-  --candidate-manifest candidate/final-candidate-manifest.json \
-  --acceptance evidence/acceptance.json \
-  --zone <zone of the run, for example the region plus -b> \
-  --cleanup-status clean \
-  --output-dir evidence
-```
+   ```bash
+   gh run download <run id> --repo faberline/tape -n tape-release-candidate-<run id>-<run attempt> -D candidate
+   ```
 
-The script writes `run.json`, `images.json` and `cleanup.json` into `--output-dir`. Then run the receipt command above on them. The rules:
+   The folder then holds `tape-gke-receipt.json` and `tape-gke-receipt.json.sha256`. Run `ls candidate` and use the paths you see. Read the receipt before you use it: `python3 -m json.tool candidate/tape-gke-receipt.json`.
+5. Make the four inputs of `tape-release.yml` (see "Make the four inputs of tape-release.yml" below).
+6. Dispatch `tape-release.yml` on the tag. The owner approves it first, because the dispatch creates the release:
 
-- `run_id`, `project_id` and `region` come from `acceptance.json`. Each must be a non-empty string.
-- The zone must start with the run region. For example, `asia-east1-b` belongs to `asia-east1`.
-- `git_sha` is the first 12 characters of the candidate commit. The image is the candidate root digest.
-- Pass `--cleanup-status clean` only after the job log of the GKE run shows that the run deleted its namespace. Any other value makes the script exit with `GKE evidence refused: cleanup status must be clean` and write nothing.
-- The script checks every input before it writes a file. The receipt script then checks all five files again.
+   ```bash
+   gh workflow run tape-release.yml --ref "tape@<version>" -f version=<version> -f candidate_run_id=<run id> -f candidate_run_attempt=<run attempt> -f gke_receipt_b64="$gke_receipt_b64" -f gke_receipt_sha256="$gke_receipt_sha256" -f gke_receipt_sidecar_b64="$gke_receipt_sidecar_b64" -f gke_receipt_sidecar_sha256="$gke_receipt_sidecar_sha256"
+   ```
+
+   It takes the inputs `version` (semver, without the `tape@` prefix), `candidate_run_id` (the ID of the successful `tape-release-candidate` run) and `candidate_run_attempt` (the attempt of that run).
+7. After the release exists, comment the release on each issue it fixes.
 
 ## The previous image (tape@0.5.0)
 
@@ -80,9 +85,9 @@ Two options exist:
   ```
 
   It starts GKE nodes and costs money. The owner decides first.
-- (b) The candidate run itself. The `gke-e2e` job of `tape-release-candidate.yml` runs the matrix `operator_recovery`, `operator_ha`, `operator_restore` and `operator_upgrade`. It gets `previous_image` from the candidate input.
+- (b) The candidate run itself. `operator_upgrade` is one of the four suites of the candidate run (the `gke-e2e` job of `tape-release-candidate.yml`). Its result file must say `ok`. It gets `previous_image` from the candidate input.
 
-This page starts no paid run and gives no approval. `operator_upgrade` last failed on GKE in run 44305850703 (tape#210). Pull request 212 fixed it. No GKE run has proved the fix yet.
+This page starts no paid run and gives no approval. The seventh candidate run 47612716903 passed `operator_upgrade` on GKE.
 
 ## The four free gates
 
@@ -94,7 +99,7 @@ This page starts no paid run and gives no approval. `operator_upgrade` last fail
 
 ## Make the four inputs of tape-release.yml
 
-After the receipt exists, run these commands in the folder that holds `tape-gke-receipt.json` and `tape-gke-receipt.json.sha256`:
+Run these commands in the folder that holds the receipt of step 4 of "The steps of a release":
 
 ```bash
 gke_receipt_b64="$(base64 -w0 tape-gke-receipt.json)"
@@ -120,19 +125,9 @@ The step `Decode and bind sanitized GKE receipt` enforces these rules:
 
 The sidecar is hashed as its exact bytes, including the final newline.
 
-## Dispatch tape-release
-
-`tape-release.yml` takes three more inputs:
-
-- `version`: semver, without the `tape@` prefix.
-- `candidate_run_id`: the ID of the successful `tape-release-candidate` run.
-- `candidate_run_attempt`: the attempt of that run.
-
-Dispatching `tape-release.yml` creates the release. It needs the owner's approval. This page does not give that approval.
-
 ## Check the receipt before dispatch
 
-Two commands check the receipt. Neither makes it.
+Two commands check the receipt. Neither makes the receipt.
 
 - `scripts/verify-release-artifacts.sh`, with the required options of its usage block (`--repo`, `--tag`, `--commit`, `--candidate-run-id`, `--candidate-run-attempt`, `--mode candidate`):
 
@@ -146,3 +141,7 @@ Two commands check the receipt. Neither makes it.
   ```
 
 - `python3 scripts/verify-release-contract.py --self-test`
+
+## Manual GCP acceptance (not a release input)
+
+`acceptance/gcp/scripts/verify-tape.sh` stays in the repository as a manual tool for a zonal GCP acceptance with a backup bucket. It makes `acceptance.json` (schema `axiom.gcp.operator.acceptance.v1`). The release path does not read that file: the receipt is made from the four suite results of the candidate run. Run it by hand only when the owner asks. This is the only place of the page that names `verify-tape.sh`.

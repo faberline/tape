@@ -12,7 +12,7 @@ How to deploy, run, benchmark and check tape. The runbook pages keep their paths
 | [Stability promise](stability-promise.md) | What `1.0.0` promises not to break before `2.0.0`: API, wire format, on-disk format, CRD, CLI flags |
 | [Public API TLS](public-api-tls.md) | Where TLS ends for the public API, and the opt-in ingress and NetworkPolicy component |
 | [Smoke sequence and release gates](smoke-and-release-gates.md) | End-to-end smoke sequence and release-readiness gates |
-| [Release receipt](release-receipt.md) | The command that makes the GKE release receipt and how its bytes become the inputs of tape-release |
+| [Release receipt](release-receipt.md) | The candidate run that makes the GKE release receipt, the steps of a release and how the receipt bytes become the inputs of tape-release |
 | [Cold restore runbook](../runbooks/cold-restore.md) | Ad-hoc backups, destination storage schemes, and cold restore via bootstrap-if-empty |
 | [Disk-full runbook](../runbooks/disk-full.md) | Degraded read-only mode on ENOSPC, metric diagnosis, and volume recovery |
 | [Node drain and PodDisruptionBudget](../runbooks/node-drain-and-pdb.md) | Unblocking a drain on the direct-install singleton and verifying recovery |
