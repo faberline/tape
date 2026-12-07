@@ -7,10 +7,10 @@ directory. They do not mock the script.
 
 from __future__ import annotations
 
-import copy
 import hashlib
 import importlib.util
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -206,6 +206,10 @@ class MakeGkeReceiptTest(unittest.TestCase):
             self.assertNotIn(forbidden, scoped)
         for forbidden in ("gs://", "axiom-502607", "asia-east1"):
             self.assertNotIn(forbidden, raw)
+        self.assertIsNone(
+            re.search(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}", raw),
+            "the receipt must hold no e-mail address",
+        )
 
 
 if __name__ == "__main__":
