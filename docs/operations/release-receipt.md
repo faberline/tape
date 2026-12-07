@@ -29,8 +29,10 @@ The suite `operator_upgrade` (test `rolling_image_upgrade_loses_no_data`) has no
 2. Candidate run (paid; the owner approves it first with a cap in TWD):
 
    ```bash
-   gh workflow run tape-release-candidate.yml -f version=<version> -f commit=<sha>
+   gh workflow run tape-release-candidate.yml -f version=<version> -f commit=<sha> -f previous_image=<digest>
    ```
+
+   `<digest>` is the previous release image, `ghcr.io/faberline/tape@sha256:<64 hex>`; see "The previous image (tape@0.5.0)" below.
 
    It runs the free gates, the builds, the image, the four GKE suites (`operator_recovery`, `operator_ha`, `operator_restore`, `operator_upgrade`) and the job `result`, which makes the receipt. A failed run is not rerun without a new approval. Record the run URL, the run id and the run attempt.
 3. The annotated tag `tape@<version>` on the candidate commit. The owner makes it, after the candidate run is green and before the dispatch. No routine makes a tag.
