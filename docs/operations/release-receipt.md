@@ -80,7 +80,7 @@ Two options exist:
   ```
 
   It starts GKE nodes and costs money. The owner decides first.
-- (b) The candidate run itself. The `gke-e2e` job of `tape-release-candidate.yml` runs the matrix `operator_recovery`, `operator_ha` and `operator_upgrade`. It gets `previous_image` from the candidate input.
+- (b) The candidate run itself. The `gke-e2e` job of `tape-release-candidate.yml` runs the matrix `operator_recovery`, `operator_ha`, `operator_restore` and `operator_upgrade`. It gets `previous_image` from the candidate input.
 
 This page starts no paid run and gives no approval. `operator_upgrade` last failed on GKE in run 44305850703 (tape#210). Pull request 212 fixed it. No GKE run has proved the fix yet.
 

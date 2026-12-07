@@ -37,7 +37,7 @@ SUITE_SERVER_STATEFULSET_CONTAINER = (
 SUITE_SERVER_POD_INVENTORY = (
     '    let server_ids = assert_pods_run(expected, SERVER_LABEL, "server", 1);'
 )
-GKE_SUITES = "[operator_recovery, operator_ha, operator_upgrade]"
+GKE_SUITES = "[operator_recovery, operator_ha, operator_restore, operator_upgrade]"
 
 TAPE_GATES = (
     "python3 scripts/verify-release-contract.py --self-test",
@@ -384,9 +384,38 @@ def assert_gke_e2e(job: str) -> None:
         "        E2E_EXPECTED_IMAGE=${{ needs.ghcr-image-and-attest.outputs.image_repo }}@${{ needs.ghcr-image-and-attest.outputs.root_digest }}\n",
         "        E2E_EXPECTED_RUNTIME_DIGEST=${{ needs.ghcr-image-and-attest.outputs.amd64_digest }}\n",
         "        E2E_PREVIOUS_IMAGE=${{ needs.identity.outputs.previous_image }}\n",
+        "        E2E_BACKUP_BUCKET=tape-restore-drill-20261112\n",
     ):
         if required not in job:
             fail(f"gke-e2e does not bind the prebuilt candidate: {required.strip()}")
+
+
+def assert_gke_receipt_step(result: str) -> None:
+    download = (
+        "      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0\n"
+        "        with:\n"
+        "          pattern: gke-test-evidence-${{ github.run_id }}-${{ github.run_attempt }}-*\n"
+    )
+    if download not in result:
+        fail("result job does not download the GKE suite evidence artifacts")
+    step = step_block(result, "Build the GKE release receipt from the four suite results")
+    if "continue-on-error" in step:
+        fail("GKE release receipt step must not use continue-on-error")
+    script = run_script(step)
+    suites = GKE_SUITES.strip("[]").split(", ")
+    for required in (
+        "set -euo pipefail",
+        "scripts/make-gke-suite-result.py",
+        "scripts/make-gke-release-receipt.py",
+        "--output candidate/tape-gke-receipt.json",
+        "gke-evidence/gke-test-evidence-",
+        *suites,
+    ):
+        if required not in script:
+            fail(f"GKE release receipt step lacks {required}")
+    for uploaded in ("candidate/tape-gke-receipt.json", "candidate/tape-gke-receipt.json.sha256"):
+        if f"            {uploaded}\n" not in result:
+            fail(f"result job does not upload {uploaded}")
 
 
 def parse_needs(job: str) -> tuple[str, ...]:
@@ -489,6 +518,7 @@ def check_contract(candidate: str, promotion: str) -> None:
         )
         if not binding.search(result):
             fail(f"final candidate receipt lacks the {job} result binding")
+    assert_gke_receipt_step(result)
     if 'schema:"cclab.tape.candidate-manifest.v1"' not in candidate:
         fail("candidate manifest schema changed")
     if '--mode full' not in run_script(step_block(job_block(candidate, "verify-candidate"), "Verify full run-scoped candidate supply chain")):
@@ -797,6 +827,31 @@ def self_test() -> None:
         ),
         "gke-e2e-drops-operator-upgrade": (
             replace_once(candidate, f"        suite: {GKE_SUITES}\n", "        suite: [operator_recovery, operator_ha]\n", "gke-e2e-drops-operator-upgrade"),
+            promotion,
+        ),
+        "gke-e2e-drops-operator-restore": (
+            replace_once(candidate, f"        suite: {GKE_SUITES}\n", "        suite: [operator_recovery, operator_ha, operator_upgrade]\n", "gke-e2e-drops-operator-restore"),
+            promotion,
+        ),
+        "gke-e2e-drops-backup-bucket": (
+            replace_once(candidate, "        E2E_BACKUP_BUCKET=tape-restore-drill-20261112\n", "", "gke-e2e-drops-backup-bucket"),
+            promotion,
+        ),
+        "receipt-step-continue-on-error": (
+            replace_once(
+                candidate,
+                "      - name: Build the GKE release receipt from the four suite results\n        shell: bash\n",
+                "      - name: Build the GKE release receipt from the four suite results\n        shell: bash\n        continue-on-error: true\n",
+                "receipt-step-continue-on-error",
+            ),
+            promotion,
+        ),
+        "receipt-step-missing": (
+            replace_once(candidate, "      - name: Build the GKE release receipt from the four suite results\n", "      - name: Something else\n", "receipt-step-missing"),
+            promotion,
+        ),
+        "receipt-not-uploaded": (
+            replace_once(candidate, "            candidate/tape-gke-receipt.json.sha256\n", "", "receipt-not-uploaded"),
             promotion,
         ),
         "gke-e2e-drops-previous-image": (

@@ -608,7 +608,7 @@ jobs:
       max-parallel: 1
       fail-fast: false
       matrix:
-        suite: [operator_recovery, operator_ha, operator_upgrade]
+        suite: [operator_recovery, operator_ha, operator_restore, operator_upgrade]
     permissions:
       id-token: write
       contents: read
@@ -627,6 +627,7 @@ jobs:
         E2E_EXPECTED_IMAGE=${{ needs.ghcr-image-and-attest.outputs.image_repo }}@${{ needs.ghcr-image-and-attest.outputs.root_digest }}
         E2E_EXPECTED_RUNTIME_DIGEST=${{ needs.ghcr-image-and-attest.outputs.amd64_digest }}
         E2E_PREVIOUS_IMAGE=${{ needs.identity.outputs.previous_image }}
+        E2E_BACKUP_BUCKET=tape-restore-drill-20261112
       evidence-suffix: ${{ matrix.suite }}
       aw-ref: 05b83b1f7fe58ee57fb4390f71c3900aa12fdbff
 
@@ -745,6 +746,26 @@ jobs:
             --manifest-sidecar candidate/final-candidate-manifest.json.sha256 \
             --artifacts-dir candidate \
             --mode local
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: gke-test-evidence-${{ github.run_id }}-${{ github.run_attempt }}-*
+          path: gke-evidence
+      - name: Build the GKE release receipt from the four suite results
+        shell: bash
+        run: |
+          set -euo pipefail
+          results="$RUNNER_TEMP/gke-suite-results"
+          mkdir -p "$results"
+          for suite in operator_recovery operator_ha operator_restore operator_upgrade; do
+            python3 scripts/make-gke-suite-result.py \
+              --evidence-dir "gke-evidence/gke-test-evidence-${{ github.run_id }}-${{ github.run_attempt }}-${suite}" \
+              --suite "$suite" \
+              --output "$results/${suite}.json"
+          done
+          python3 scripts/make-gke-release-receipt.py \
+            --candidate-manifest candidate/final-candidate-manifest.json \
+            --suite-results "$results" \
+            --output candidate/tape-gke-receipt.json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: tape-release-candidate-${{ github.run_id }}-${{ github.run_attempt }}
@@ -755,5 +776,7 @@ jobs:
             candidate/spdx-arm64.json
             candidate/final-candidate-manifest.json
             candidate/final-candidate-manifest.json.sha256
+            candidate/tape-gke-receipt.json
+            candidate/tape-gke-receipt.json.sha256
           if-no-files-found: error
           overwrite: false
