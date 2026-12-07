@@ -418,6 +418,21 @@ def assert_gke_receipt_step(result: str) -> None:
             fail(f"result job does not upload {uploaded}")
 
 
+def assert_candidate_job_count(verifier: str) -> None:
+    block = re.search(r"validate_candidate_job_inventory\(\) \{\n(.*?)\n\}", verifier, re.DOTALL)
+    if not block:
+        fail("verify-release-artifacts.sh has no validate_candidate_job_inventory function")
+    count = re.search(r"length == (\d+) and", block.group(1))
+    names = re.search(r"\[\.\[\]\.name\] \| sort == \[([^\]]*)\]", block.group(1))
+    if not count or not names:
+        fail("validate_candidate_job_inventory has no job count or job name list")
+    listed = re.findall(r'"([^"]+)"', names.group(1))
+    if int(count.group(1)) != len(listed):
+        fail(
+            f"validate_candidate_job_inventory expects {count.group(1)} jobs but lists {len(listed)} names"
+        )
+
+
 def parse_needs(job: str) -> tuple[str, ...]:
     match = re.search(r"^    needs: \[([^]]+)\]$", job, re.MULTILINE)
     if not match:
@@ -772,6 +787,14 @@ def self_test() -> None:
         path: sha256(path) for path in (CANDIDATE_PATH, PROMOTION_PATH, RECOVERY_SUITE, IMAGE_SUITE)
     }
     check_contract(candidate, promotion)
+    artifact_verifier = ARTIFACT_VERIFIER.read_text()
+    assert_candidate_job_count(artifact_verifier)
+    try:
+        assert_candidate_job_count(artifact_verifier.replace("length == 18 and", "length == 17 and", 1))
+    except ContractError:
+        pass
+    else:
+        fail("negative control passed: candidate job count 17 for 18 names")
 
     static_mutations = {
         "tag-first-build": (
