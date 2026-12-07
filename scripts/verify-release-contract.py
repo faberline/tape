@@ -832,7 +832,7 @@ def self_test() -> None:
             promotion,
         ),
         "gke-e2e-aw-ref-drift": (
-            replace_once(candidate, "      aw-ref: 05b83b1f7fe58ee57fb4390f71c3900aa12fdbff\n", "      aw-ref: main\n", "gke-e2e-aw-ref-drift"),
+            replace_once(candidate, "      aw-ref: c8311b56e36f05c8a89ee82c4fbce7fe46152b6e\n", "      aw-ref: main\n", "gke-e2e-aw-ref-drift"),
             promotion,
         ),
         "gke-e2e-root-digest-swap": (

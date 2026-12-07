@@ -280,9 +280,9 @@ jobs:
       id-token: write
       contents: read
       packages: read
-    uses: faberline/aw/.github/workflows/gke-test.yml@05b83b1f7fe58ee57fb4390f71c3900aa12fdbff
+    uses: faberline/aw/.github/workflows/gke-test.yml@c8311b56e36f05c8a89ee82c4fbce7fe46152b6e
     with:
-      aw-ref: 05b83b1f7fe58ee57fb4390f71c3900aa12fdbff
+      aw-ref: c8311b56e36f05c8a89ee82c4fbce7fe46152b6e
       image: ${{ needs.resolve.outputs.image }}
       image-name: ghcr.io/faberline/tape
       namespace: tape
