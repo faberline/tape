@@ -274,6 +274,7 @@ source below states its direct contribution.
 Release 0.4.11 (2026-07-25, digest-pinned multi-arch GHCR image) passed four
 GKE acceptance runs on 2026-07-23 and 2026-07-24. That is historical
 evidence; it does not define the current contract.
+The script `verify-tape.sh` is a manual tool and not a release input: the release receipt comes from the candidate run, see [Release receipt](docs/operations/release-receipt.md).
 
 ### Operations and observability
 

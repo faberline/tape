@@ -45,7 +45,7 @@ jobs:
       - name: Check the aw gke-test pins
         run: |
           python3 scripts/ci/check_aw_gke_pin.py
-          cd scripts/ci && python3 -m unittest test_check_aw_gke_pin test_select_e2e test_make_gke_suite_result test_make_gke_release_receipt
+          cd scripts/ci && python3 -m unittest test_check_aw_gke_pin test_select_e2e test_make_gke_suite_result test_make_gke_release_receipt test_release_receipt_doc
       # The free contract check of the release workflows. The free-gate workflow runs only on main, so the pull request runs it here (issue 278).
       - name: Check the release contract
         run: |
