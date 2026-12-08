@@ -341,9 +341,25 @@ pub(crate) async fn replay_all_ids(http: &reqwest::Client, base: &str, topic: &s
     }
 }
 
-/// Checks that exactly `want` live pods match `label`, that each runs the
-/// expected image in `name`, and that each runtime `imageID` binds it.
-/// Returns the image IDs.
+/// The pods of a `kubectl get pods -o json` list that are alive: not being
+/// deleted, and not finished. A pod that a node shutdown ended stays in the
+/// list with phase `Failed` and no `deletionTimestamp`, while its
+/// controller already made the replacement.
+fn live_pods(pods: &Value) -> Vec<&Value> {
+    pods["items"]
+        .as_array()
+        .map(|all| {
+            all.iter()
+                .filter(|p| p["metadata"]["deletionTimestamp"].is_null())
+                .filter(|p| !matches!(p["status"]["phase"].as_str(), Some("Failed" | "Succeeded")))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Checks that exactly `want` live pods (not being deleted, not Failed or
+/// Succeeded) match `label`, that each runs the expected image in `name`, and
+/// that each runtime `imageID` binds it. Returns the image IDs.
 pub(crate) fn assert_pods_run(
     expected: &Expected,
     label: &str,
@@ -351,14 +367,7 @@ pub(crate) fn assert_pods_run(
     want: u64,
 ) -> Vec<String> {
     let pods = kubectl_json(&["get", "pods", "-l", label]);
-    let live: Vec<&Value> = pods["items"]
-        .as_array()
-        .map(|all| {
-            all.iter()
-                .filter(|p| p["metadata"]["deletionTimestamp"].is_null())
-                .collect()
-        })
-        .unwrap_or_default();
+    let live = live_pods(&pods);
     assert_eq!(live.len() as u64, want, "pods with {label}");
     live.iter()
         .map(|pod| {
@@ -444,6 +453,69 @@ fn stamps_accepts_the_short_and_the_full_sha() {
     assert!(!stamps("89abcdef", "01234567"));
     assert!(!stamps("0123456789ABCDEF", "01234567"));
     assert!(!stamps("89abcdef", full));
+}
+
+/// A pod object for the live-pod filter tests: a name, a phase and an
+/// optional `deletionTimestamp`.
+fn filter_pod(name: &str, phase: &str, deleting: bool) -> Value {
+    let mut meta = json!({ "name": name });
+    if deleting {
+        meta["deletionTimestamp"] = json!("2026-12-08T00:00:00Z");
+    }
+    json!({ "metadata": meta, "status": { "phase": phase } })
+}
+
+/// The names of the live pods of a list of pod objects, in order.
+fn live_names(items: Vec<Value>) -> Vec<String> {
+    let list = json!({ "items": items });
+    live_pods(&list)
+        .iter()
+        .map(|p| p["metadata"]["name"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn live_pods_drops_a_failed_pod() {
+    // A pod that a node shutdown ended: phase Failed, no deletionTimestamp.
+    let got = live_names(vec![
+        filter_pod("a", "Running", false),
+        filter_pod("b", "Failed", false),
+        filter_pod("c", "Running", false),
+    ]);
+    assert_eq!(got, ["a", "c"]);
+}
+
+#[test]
+fn live_pods_drops_a_succeeded_pod() {
+    let got = live_names(vec![
+        filter_pod("a", "Running", false),
+        filter_pod("b", "Succeeded", false),
+    ]);
+    assert_eq!(got, ["a"]);
+}
+
+#[test]
+fn live_pods_drops_a_pod_being_deleted() {
+    let got = live_names(vec![
+        filter_pod("a", "Running", false),
+        filter_pod("b", "Running", true),
+    ]);
+    assert_eq!(got, ["a"]);
+}
+
+#[test]
+fn live_pods_keeps_pending_and_running() {
+    let got = live_names(vec![
+        filter_pod("a", "Pending", false),
+        filter_pod("b", "Running", false),
+    ]);
+    assert_eq!(got, ["a", "b"]);
+}
+
+#[test]
+fn live_pods_of_an_empty_list() {
+    assert!(live_pods(&json!({})).is_empty());
+    assert!(live_pods(&json!({ "items": [] })).is_empty());
 }
 
 #[cfg(test)]
