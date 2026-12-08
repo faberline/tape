@@ -182,12 +182,26 @@ impl Cluster {
         None
     }
 
+    /// The leader, only when every other live node also reports it as leader.
+    async fn agreed_leader(&self) -> Option<usize> {
+        let i = self.leader().await?;
+        let expected = raft_runtime::NodeId::new(i as u64);
+        for (j, n) in self.live() {
+            if j != i && n.raft.leader().await != Some(expected) {
+                return None;
+            }
+        }
+        Some(i)
+    }
+
+    /// Returns once one leader is stable for 3 samples and every other live
+    /// node reports it as leader.
     async fn wait_leader(&self) -> usize {
         let deadline = Instant::now() + Duration::from_secs(8);
         let mut stable = None;
         let mut samples = 0;
         loop {
-            if let Some(i) = self.leader().await {
+            if let Some(i) = self.agreed_leader().await {
                 if stable == Some(i) {
                     samples += 1;
                 } else {
@@ -648,6 +662,32 @@ async fn fresh_node_catches_up_via_install_snapshot() {
     let got = c.payload_ns(2);
     for i in 0..20 {
         assert!(got.contains(&i), "fresh node holds n={i}");
+    }
+    c.shutdown().await;
+}
+
+/// `wait_leader` returns only when every other live node already reports the
+/// same leader, so a request sent to a follower right after it gets a
+/// leader hint (issue #314).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wait_leader_returns_only_when_followers_know_the_leader() {
+    let _guard = CLUSTER_TEST_LOCK.lock().await;
+    let mut c = Cluster::prepare(3).await;
+    c.start_all(1024);
+
+    let leader = c.wait_leader().await;
+    assert!(
+        c.raft(leader).is_leader().await,
+        "chosen node is the leader"
+    );
+    for (i, n) in c.live() {
+        if i != leader {
+            assert_eq!(
+                n.raft.leader().await,
+                Some(raft_runtime::NodeId::new(leader as u64)),
+                "follower {i} must know leader {leader} when wait_leader returns",
+            );
+        }
     }
     c.shutdown().await;
 }
