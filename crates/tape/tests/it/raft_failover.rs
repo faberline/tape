@@ -582,6 +582,7 @@ async fn concurrent_ingress_across_all_replicas_commits_without_raft_timeouts() 
                 log_tail(&dir.path().join("node.log"), 120),
             );
         }
+        print_raft_diagnostics(&dirs);
         panic!("phase=concurrent-ingress append failure: {error:#}");
     }
 
@@ -643,6 +644,7 @@ async fn concurrent_ingress_across_all_replicas_commits_without_raft_timeouts() 
             "replica {base} must match exact expected event set",
         );
     }
+    print_raft_diagnostics(&dirs);
 }
 
 /// Sends both stdout and stderr of a child to `path`, in the order written,
@@ -686,6 +688,49 @@ fn log_tail(path: &std::path::Path, lines: usize) -> String {
     }
 }
 
+/// Lines of a node log that show raft slow saves, late ticks, node lock
+/// waits, elections or terms, each prefixed with the node index.
+fn raft_diagnostic_lines(log: &str, node: usize) -> Vec<String> {
+    const MARKS: [&str; 5] = [
+        "raft: slow save",
+        "raft: tick task woke late",
+        "raft: tick waited for the node lock",
+        "election",
+        "term",
+    ];
+    log.lines()
+        .filter(|line| {
+            let lower = line.to_lowercase();
+            MARKS.iter().any(|mark| lower.contains(mark))
+        })
+        .map(|line| format!("node {node}: {line}"))
+        .collect()
+}
+
+/// Writes the raft diagnostic lines of every node log to the real stderr.
+/// `eprintln!` is captured by the test harness for a passing test, so this
+/// writes to `std::io::stderr()` directly.
+fn print_raft_diagnostics(dirs: &[tempfile::TempDir]) {
+    use std::io::Write;
+    let mut err = std::io::stderr().lock();
+    for (i, dir) in dirs.iter().enumerate() {
+        match std::fs::read_to_string(dir.path().join("node.log")) {
+            Ok(text) => {
+                let _ = writeln!(err, "phase=concurrent-ingress raft diagnostics node {i}");
+                for line in raft_diagnostic_lines(&text, i) {
+                    let _ = writeln!(err, "{line}");
+                }
+            }
+            Err(error) => {
+                let _ = writeln!(
+                    err,
+                    "phase=concurrent-ingress raft diagnostics node {i}: log unreadable: {error}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn log_tail_returns_last_lines_and_reports_missing_file() {
     let dir = tempfile::tempdir().unwrap();
@@ -704,4 +749,34 @@ fn log_tail_returns_last_lines_and_reports_missing_file() {
         missing.contains("unreadable"),
         "missing file must be reported: {missing}"
     );
+}
+
+#[test]
+fn raft_diagnostic_lines_keeps_only_raft_slow_tick_election_and_term_lines() {
+    let log = [
+        "INFO raft: slow save save_ms=51",
+        "INFO unrelated line",
+        "WARN raft: tick task woke late wait_ms=300",
+        "INFO raft: tick waited for the node lock wait_ms=12",
+        "INFO Election started",
+        "INFO entered new TERM 7",
+    ]
+    .join("\n");
+    let lines = raft_diagnostic_lines(&log, 2);
+    assert_eq!(
+        lines,
+        vec![
+            "node 2: INFO raft: slow save save_ms=51".to_string(),
+            "node 2: WARN raft: tick task woke late wait_ms=300".to_string(),
+            "node 2: INFO raft: tick waited for the node lock wait_ms=12".to_string(),
+            "node 2: INFO Election started".to_string(),
+            "node 2: INFO entered new TERM 7".to_string(),
+        ],
+    );
+}
+
+#[test]
+fn raft_diagnostic_lines_returns_nothing_for_a_quiet_log() {
+    let lines = raft_diagnostic_lines("INFO started\nINFO ready", 0);
+    assert!(lines.is_empty(), "quiet log must give no lines: {lines:?}");
 }
