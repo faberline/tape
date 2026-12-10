@@ -310,14 +310,12 @@ fn backup_object_key(log: &str) -> Result<String, String> {
         .ok_or_else(|| "the backup JSON has no object.key".to_owned())
 }
 
-/// The `bootstrapSeedUri` of a backup object: `gs://<bucket>/<prefix>/<key>`,
-/// where the key may already include the prefix.
+/// The `bootstrapSeedUri` of a backup object: `gs://<bucket>/<key>`, with
+/// `<key>` exactly the `object.key` that the backup job printed. The GCS sink
+/// writes `<prefix>-<seconds>.json` (a dash, not a folder), so the key is
+/// never changed or prefixed.
 fn seed_uri(bucket: &str, key: &str) -> String {
-    if key.starts_with(&format!("{PREFIX}/")) {
-        format!("gs://{bucket}/{key}")
-    } else {
-        format!("gs://{bucket}/{PREFIX}/{key}")
-    }
+    format!("gs://{bucket}/{key}")
 }
 
 /// Waits until exactly `want` live server pods exist and every one is Ready,
@@ -550,10 +548,10 @@ mod tests {
 
     #[test]
     fn backup_object_key_reads_the_pretty_json() {
-        let log = "some line\n{\n  \"object\": { \"key\": \"restore-drill/tape-1.snap\", \"bytes\": 12 }\n}\n";
+        let log = "some line\n{\n  \"object\": { \"key\": \"restore-drill-1796824486.json\", \"bytes\": 12 }\n}\n";
         assert_eq!(
             backup_object_key(log),
-            Ok("restore-drill/tape-1.snap".to_owned())
+            Ok("restore-drill-1796824486.json".to_owned())
         );
     }
 
@@ -576,7 +574,15 @@ mod tests {
     }
 
     #[test]
-    fn seed_uri_adds_the_prefix_to_a_bare_key() {
-        assert_eq!(seed_uri("b", "x.snap"), "gs://b/restore-drill/x.snap");
+    fn seed_uri_keeps_a_dash_key_at_the_bucket_root() {
+        assert_eq!(
+            seed_uri("b", "restore-drill-1796824486.json"),
+            "gs://b/restore-drill-1796824486.json"
+        );
+    }
+
+    #[test]
+    fn seed_uri_does_not_add_a_folder_to_a_bare_key() {
+        assert_eq!(seed_uri("b", "x.snap"), "gs://b/x.snap");
     }
 }
